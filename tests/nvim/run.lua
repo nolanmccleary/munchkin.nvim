@@ -17,6 +17,7 @@ local LUA_MODULES = {
   "munchkin.config",
   "munchkin.health",
   "munchkin.issue",
+  "munchkin.ui",
   "munchkin.windows",
 }
 

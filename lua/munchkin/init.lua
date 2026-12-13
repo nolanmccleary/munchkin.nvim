@@ -5,25 +5,29 @@ local config = require("munchkin.config")
 local M = {
   _did_setup = false,
   _watcher = nil,
+  _watch_timer = nil,
   _status_cache = {},
 }
 
-local function read_text_uv(path)
+function M._read_json(path)
   local fd = vim.uv.fs_open(path, "r", 438)
   if not fd then
     return nil
   end
   local stat = vim.uv.fs_fstat(fd)
-  local data = stat and vim.uv.fs_read(fd, stat.size, 0) or nil
+  local raw = stat and vim.uv.fs_read(fd, stat.size, 0) or nil
   vim.uv.fs_close(fd)
-  return data
+  if not raw then
+    return nil
+  end
+  local ok, dec = pcall(vim.json.decode, raw)
+  return (ok and type(dec) == "table") and dec or nil
 end
 
-local function count_bucket_yamls(m_dir)
-  local counts = { issues = 0, staged = 0, fixed = 0 }
+function M._walk_issue_yamls(m_dir, buckets, fn)
   local ad = vim.uv.fs_scandir(m_dir)
   if not ad then
-    return counts
+    return
   end
   while true do
     local agent_name, atype = vim.uv.fs_scandir_next(ad)
@@ -39,7 +43,7 @@ local function count_bucket_yamls(m_dir)
             break
           end
           if ctype == "directory" and not convo_name:match("^%.") then
-            for bucket, _ in pairs(counts) do
+            for _, bucket in ipairs(buckets) do
               local bd = vim.uv.fs_scandir(m_dir .. "/" .. agent_name .. "/" .. convo_name .. "/" .. bucket)
               if bd then
                 while true do
@@ -48,7 +52,7 @@ local function count_bucket_yamls(m_dir)
                     break
                   end
                   if ftype == "file" and fname:match("%.yaml$") then
-                    counts[bucket] = counts[bucket] + 1
+                    fn(bucket, fname)
                   end
                 end
               end
@@ -58,7 +62,6 @@ local function count_bucket_yamls(m_dir)
       end
     end
   end
-  return counts
 end
 
 function M.statusline(repo_root)
@@ -77,12 +80,8 @@ function M.statusline(repo_root)
     return cached.text
   end
 
-  local raw = read_text_uv(state_file)
-  if not raw then
-    return ""
-  end
-  local ok_dec, st = pcall(vim.json.decode, raw)
-  if not ok_dec or type(st) ~= "table" then
+  local st = M._read_json(state_file)
+  if not st then
     return ""
   end
 
@@ -97,7 +96,11 @@ function M.statusline(repo_root)
       end
     end
     local paused_n = #(st.paused_sessions or {})
-    local counts = count_bucket_yamls(repo .. "/.munchkin")
+    local counts = { issues = 0, staged = 0 }
+    M._walk_issue_yamls(repo .. "/.munchkin", { "issues", "staged" }, function(bucket)
+      counts[bucket] = counts[bucket] + 1
+    end)
+
     local parts = {}
     if running > 0 then
       table.insert(parts, string.format("%d running", running))
@@ -111,11 +114,7 @@ function M.statusline(repo_root)
     if counts.issues > 0 then
       table.insert(parts, string.format("%d %s", counts.issues, counts.issues == 1 and "issue" or "issues"))
     end
-    if #parts == 0 then
-      text = "Munchkin: idle"
-    else
-      text = "Munchkin: " .. table.concat(parts, " · ")
-    end
+    text = (#parts == 0) and "Munchkin: idle" or ("Munchkin: " .. table.concat(parts, " · "))
   end
 
   M._status_cache[repo] = { ts = now, mtime = mtime_key, text = text }
@@ -127,6 +126,11 @@ function M.defaults()
 end
 
 function M.stop_watcher()
+  if M._watch_timer then
+    pcall(function() M._watch_timer:stop() end)
+    pcall(function() M._watch_timer:close() end)
+    M._watch_timer = nil
+  end
   if M._watcher then
     pcall(function() M._watcher:stop() end)
     pcall(function() M._watcher:close() end)
@@ -149,12 +153,27 @@ function M.ensure_watcher(repo_root)
   end
   local ok = pcall(function()
     handle:start(m_dir, { recursive = true }, vim.schedule_wrap(function()
-      if vim.fn.getcmdwintype() == "" then
-        pcall(vim.cmd, "checktime")
+      if M._watch_timer then
+        pcall(function() M._watch_timer:stop() end)
+        pcall(function() M._watch_timer:close() end)
       end
-      local ok_b, board_mod = pcall(require, "munchkin.board")
-      if ok_b and type(board_mod._on_fs_change) == "function" then
-        board_mod._on_fs_change()
+      local timer = vim.uv.new_timer()
+      M._watch_timer = timer
+      if timer then
+        timer:start(50, 0, vim.schedule_wrap(function()
+          if M._watch_timer == timer then
+            pcall(function() timer:close() end)
+            M._watch_timer = nil
+          end
+          M._status_cache = {}
+          if vim.fn.getcmdwintype() == "" then
+            pcall(vim.cmd, "checktime")
+          end
+          local ok_b, board_mod = pcall(require, "munchkin.board")
+          if ok_b and type(board_mod._on_fs_change) == "function" then
+            board_mod._on_fs_change()
+          end
+        end))
       end
     end))
   end)
@@ -180,10 +199,8 @@ function M.setup(opts)
     group = group,
     pattern = { "*.yaml" },
     callback = function(args)
-      if args.file:find("/.munchkin/", 1, true) then
-        if vim.fn.getcmdwintype() == "" then
-          pcall(vim.cmd, "checktime")
-        end
+      if args.file:find("/.munchkin/", 1, true) and vim.fn.getcmdwintype() == "" then
+        pcall(vim.cmd, "checktime")
       end
     end,
   })

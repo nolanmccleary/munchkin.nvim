@@ -7,10 +7,11 @@ import os
 import subprocess
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from .store import IssueRecord, munchkin_dir, session_key
+from .store import IssueRecord, _pid_alive as pid_alive, munchkin_dir, session_key
 
 AGENT_PROC_NAMES = {
     "agy": ("agy", "antigravity"),
@@ -18,16 +19,26 @@ AGENT_PROC_NAMES = {
     "codex": ("codex",),
 }
 
+_HEADLESS_ALLOW_TOOLS = (
+    "create_issue",
+    "list_issues",
+    "search_issues",
+    "get_issue",
+    "update_staging",
+    "sync_comments",
+    "reply_consult",
+    "log_reply",
+)
+
 
 def detect_terminal_env(env: dict[str, str] | None = None) -> dict[str, str | None]:
     """Detect hosting terminal with priority: tmux > kitty > wezterm > unknown."""
     e = env if env is not None else os.environ
     if e.get("TMUX") and e.get("TMUX_PANE"):
-        socket_path = e["TMUX"].split(",", 1)[0]
         return {
             "terminal": "tmux",
             "window_id": e["TMUX_PANE"],
-            "tmux_socket": socket_path,
+            "tmux_socket": e["TMUX"].split(",", 1)[0],
             "listen_on": None,
         }
     if e.get("KITTY_WINDOW_ID"):
@@ -38,58 +49,41 @@ def detect_terminal_env(env: dict[str, str] | None = None) -> dict[str, str | No
             "listen_on": e.get("KITTY_LISTEN_ON"),
         }
     if e.get("WEZTERM_PANE"):
-        return {
-            "terminal": "wezterm",
-            "window_id": e["WEZTERM_PANE"],
-            "tmux_socket": None,
-            "listen_on": None,
-        }
-    return {
-        "terminal": "unknown",
-        "window_id": None,
-        "tmux_socket": None,
-        "listen_on": None,
-    }
+        return {"terminal": "wezterm", "window_id": e["WEZTERM_PANE"], "tmux_socket": None, "listen_on": None}
+    return {"terminal": "unknown", "window_id": None, "tmux_socket": None, "listen_on": None}
 
 
-def pid_alive(pid: int | None) -> bool:
-    if not pid or pid <= 0:
-        return False
+def _run(cmd: list[str], *, input: str | None = None, timeout: float = 5) -> subprocess.CompletedProcess[str] | None:
     try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
+        return subprocess.run(cmd, input=input, capture_output=True, text=True, timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
 def _read_process_table() -> dict[int, tuple[int, str]]:
-    """Return {pid: (ppid, comm)} from `ps`."""
-    try:
-        proc = subprocess.run(
-            ["ps", "-e", "-o", "pid=,ppid=,comm="],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-    except OSError:
+    """Return `{pid: (ppid, comm)}` from `ps`."""
+    proc = _run(["ps", "-e", "-o", "pid=,ppid=,comm="], timeout=2)
+    if proc is None:
         return {}
     table: dict[int, tuple[int, str]] = {}
     for line in proc.stdout.splitlines():
         parts = line.strip().split(None, 2)
-        if len(parts) < 3:
-            continue
-        try:
-            pid = int(parts[0])
-            ppid = int(parts[1])
-        except ValueError:
-            continue
-        table[pid] = (ppid, parts[2])
+        if len(parts) >= 3:
+            try:
+                table[int(parts[0])] = (int(parts[1]), parts[2])
+            except ValueError:
+                continue
     return table
+
+
+def _walk_ancestors(start_pid: int, table: dict[int, tuple[int, str]]) -> Iterator[tuple[int, str]]:
+    cur = start_pid
+    seen: set[int] = set()
+    while cur and cur not in seen and cur in table:
+        seen.add(cur)
+        ppid, comm = table[cur]
+        yield cur, comm
+        cur = ppid
 
 
 def find_agent_pid(agent: str = "agy", start_pid: int | None = None) -> int | None:
@@ -98,31 +92,42 @@ def find_agent_pid(agent: str = "agy", start_pid: int | None = None) -> int | No
     if not table:
         return None
     needles = AGENT_PROC_NAMES.get(agent, (agent,))
-    cur = start_pid or os.getpid()
-    seen: set[int] = set()
-    while cur and cur not in seen and cur in table:
-        seen.add(cur)
-        ppid, comm = table[cur]
+    for pid, comm in _walk_ancestors(start_pid or os.getpid(), table):
         low = comm.lower()
         if any(n in low for n in needles):
-            return cur
-        cur = ppid
+            return pid
     return None
 
 
 def _is_descendant(child_pid: int, ancestor_pid: int, table: dict[int, tuple[int, str]]) -> bool:
-    cur = child_pid
-    seen: set[int] = set()
-    while cur and cur not in seen and cur in table:
-        if cur == ancestor_pid:
-            return True
-        seen.add(cur)
-        cur = table[cur][0]
-    return False
+    return any(pid == ancestor_pid for pid, _ in _walk_ancestors(child_pid, table))
 
 
 class TerminalAdapter(ABC):
     name: str
+
+    def _agent_needles(self, session: dict[str, Any]) -> tuple[str, ...]:
+        agent = str(session.get("agent", "agy"))
+        return AGENT_PROC_NAMES.get(agent, (agent,))
+
+    def _run_json(self, cmd: list[str]) -> Any | None:
+        proc = _run(cmd, timeout=2)
+        if proc is None or proc.returncode != 0:
+            return None
+        try:
+            return json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            return None
+
+    def _send_steps(self, win_id: str, steps: list[tuple[str, list[str], str | None, float]]) -> dict[str, Any]:
+        for label, cmd, text_in, delay_before in steps:
+            if delay_before > 0:
+                time.sleep(delay_before)
+            proc = _run(cmd, input=text_in, timeout=5)
+            if proc is None or proc.returncode != 0:
+                err = proc.stderr.strip() if proc is not None else "command execution failed"
+                return {"ok": False, "error": f"{self.name} {label} failed: {err}"}
+        return {"ok": True, "mode": "live", "terminal": self.name, "window_id": win_id}
 
     @abstractmethod
     def is_alive(self, session: dict[str, Any]) -> bool:
@@ -136,32 +141,18 @@ class TerminalAdapter(ABC):
 class TmuxAdapter(TerminalAdapter):
     name = "tmux"
 
-    def _base_cmd(self, session: dict[str, Any]) -> list[str]:
-        cmd = ["tmux"]
+    def _base(self, session: dict[str, Any]) -> list[str]:
         sock = session.get("tmux_socket")
-        if sock:
-            cmd.extend(["-S", str(sock)])
-        return cmd
+        return ["tmux", "-S", str(sock)] if sock else ["tmux"]
 
     def is_alive(self, session: dict[str, Any]) -> bool:
         pane_id = session.get("window_id")
         if not pane_id:
             return False
-        try:
-            proc = subprocess.run(
-                self._base_cmd(session) + ["list-panes", "-a", "-F", "#{pane_id}\t#{pane_current_command}\t#{pane_pid}"],
-                capture_output=True,
-                text=True,
-                timeout=2,
-                check=False,
-            )
-        except OSError:
+        proc = _run(self._base(session) + ["list-panes", "-a", "-F", "#{pane_id}\t#{pane_current_command}\t#{pane_pid}"], timeout=2)
+        if proc is None or proc.returncode != 0:
             return False
-        if proc.returncode != 0:
-            return False
-
-        agent = str(session.get("agent", "agy"))
-        needles = AGENT_PROC_NAMES.get(agent, (agent,))
+        needles = self._agent_needles(session)
         sess_pid = session.get("pid")
         for line in proc.stdout.splitlines():
             parts = line.split("\t")
@@ -174,9 +165,8 @@ class TmuxAdapter(TerminalAdapter):
                 pane_pid = 0
             if any(n in cur_cmd for n in needles):
                 return True
-            if sess_pid and pid_alive(int(sess_pid)):
-                table = _read_process_table()
-                if pane_pid and _is_descendant(int(sess_pid), pane_pid, table):
+            if sess_pid and pid_alive(int(sess_pid)) and pane_pid:
+                if _is_descendant(int(sess_pid), pane_pid, _read_process_table()):
                     return True
             return False
         return False
@@ -184,74 +174,32 @@ class TmuxAdapter(TerminalAdapter):
     def send(self, session: dict[str, Any], text: str) -> dict[str, Any]:
         pane_id = str(session["window_id"])
         buf_name = f"munchkin_{os.getpid()}"
-        base = self._base_cmd(session)
-        p1 = subprocess.run(
-            base + ["load-buffer", "-b", buf_name, "-"],
-            input=text,
-            text=True,
-            capture_output=True,
-            timeout=5,
-            check=False,
+        base = self._base(session)
+        return self._send_steps(
+            pane_id,
+            [
+                ("load-buffer", base + ["load-buffer", "-b", buf_name, "-"], text, 0.0),
+                ("paste-buffer", base + ["paste-buffer", "-p", "-d", "-b", buf_name, "-t", pane_id], None, 0.0),
+                ("send-keys", base + ["send-keys", "-t", pane_id, "Enter"], None, 0.1),
+            ],
         )
-        if p1.returncode != 0:
-            return {"ok": False, "error": f"tmux load-buffer failed: {p1.stderr.strip()}"}
-
-        p2 = subprocess.run(
-            base + ["paste-buffer", "-p", "-d", "-b", buf_name, "-t", pane_id],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        if p2.returncode != 0:
-            return {"ok": False, "error": f"tmux paste-buffer failed: {p2.stderr.strip()}"}
-
-        time.sleep(0.1)
-        p3 = subprocess.run(
-            base + ["send-keys", "-t", pane_id, "Enter"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        if p3.returncode != 0:
-            return {"ok": False, "error": f"tmux send-keys failed: {p3.stderr.strip()}"}
-        return {"ok": True, "mode": "live", "terminal": "tmux", "window_id": pane_id}
 
 
 class KittyAdapter(TerminalAdapter):
     name = "kitty"
 
-    def _base_cmd(self, session: dict[str, Any]) -> list[str]:
-        cmd = ["kitten", "@"]
+    def _base(self, session: dict[str, Any]) -> list[str]:
         listen_on = session.get("listen_on")
-        if listen_on:
-            cmd.extend(["--to", str(listen_on)])
-        return cmd
+        return ["kitten", "@", "--to", str(listen_on)] if listen_on else ["kitten", "@"]
 
     def is_alive(self, session: dict[str, Any]) -> bool:
         win_id = session.get("window_id")
         if not win_id:
             return False
-        try:
-            proc = subprocess.run(
-                self._base_cmd(session) + ["ls"],
-                capture_output=True,
-                text=True,
-                timeout=2,
-                check=False,
-            )
-        except OSError:
+        os_wins = self._run_json(self._base(session) + ["ls"])
+        if not os_wins:
             return False
-        if proc.returncode != 0:
-            return False
-        try:
-            os_wins = json.loads(proc.stdout)
-        except json.JSONDecodeError:
-            return False
-
-        agent = str(session.get("agent", "agy"))
-        needles = AGENT_PROC_NAMES.get(agent, (agent,))
+        needles = self._agent_needles(session)
         sess_pid = session.get("pid")
         for osw in os_wins:
             for tab in osw.get("tabs", []):
@@ -260,38 +208,21 @@ class KittyAdapter(TerminalAdapter):
                         continue
                     for fg in win.get("foreground_processes", []):
                         cmdline = " ".join(str(x) for x in fg.get("cmdline", [])).lower()
-                        if any(n in cmdline for n in needles):
-                            return True
-                        if sess_pid and fg.get("pid") == int(sess_pid):
+                        if any(n in cmdline for n in needles) or (sess_pid and fg.get("pid") == int(sess_pid)):
                             return True
                     return False
         return False
 
     def send(self, session: dict[str, Any], text: str) -> dict[str, Any]:
         win_id = str(session["window_id"])
-        base = self._base_cmd(session)
-        p1 = subprocess.run(
-            base + ["send-text", "--match", f"id:{win_id}", "--bracketed-paste=enable", "--stdin"],
-            input=text,
-            text=True,
-            capture_output=True,
-            timeout=5,
-            check=False,
+        base = self._base(session)
+        return self._send_steps(
+            win_id,
+            [
+                ("send-text", base + ["send-text", "--match", f"id:{win_id}", "--bracketed-paste=enable", "--stdin"], text, 0.0),
+                ("send-key", base + ["send-key", "--match", f"id:{win_id}", "enter"], None, 0.1),
+            ],
         )
-        if p1.returncode != 0:
-            return {"ok": False, "error": f"kitty send-text failed: {p1.stderr.strip()}"}
-
-        time.sleep(0.1)
-        p2 = subprocess.run(
-            base + ["send-key", "--match", f"id:{win_id}", "enter"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        if p2.returncode != 0:
-            return {"ok": False, "error": f"kitty send-key failed: {p2.stderr.strip()}"}
-        return {"ok": True, "mode": "live", "terminal": "kitty", "window_id": win_id}
 
 
 class WezTermAdapter(TerminalAdapter):
@@ -301,24 +232,10 @@ class WezTermAdapter(TerminalAdapter):
         pane_id = session.get("window_id")
         if not pane_id:
             return False
-        try:
-            proc = subprocess.run(
-                ["wezterm", "cli", "list", "--format", "json"],
-                capture_output=True,
-                text=True,
-                timeout=2,
-                check=False,
-            )
-        except OSError:
+        panes = self._run_json(["wezterm", "cli", "list", "--format", "json"])
+        if not panes:
             return False
-        if proc.returncode != 0:
-            return False
-        try:
-            panes = json.loads(proc.stdout)
-        except json.JSONDecodeError:
-            return False
-        agent = str(session.get("agent", "agy"))
-        needles = AGENT_PROC_NAMES.get(agent, (agent,))
+        needles = self._agent_needles(session)
         for p in panes:
             if str(p.get("pane_id")) == str(pane_id):
                 title = f"{p.get('title', '')} {p.get('foreground_process_name', '')}".lower()
@@ -327,29 +244,14 @@ class WezTermAdapter(TerminalAdapter):
 
     def send(self, session: dict[str, Any], text: str) -> dict[str, Any]:
         pane_id = str(session["window_id"])
-        wrapped = f"\x1b[200~{text}\x1b[201~"
-        p1 = subprocess.run(
-            ["wezterm", "cli", "send-text", "--pane-id", pane_id, "--no-paste"],
-            input=wrapped,
-            text=True,
-            capture_output=True,
-            timeout=5,
-            check=False,
+        base = ["wezterm", "cli", "send-text", "--pane-id", pane_id, "--no-paste"]
+        return self._send_steps(
+            pane_id,
+            [
+                ("send-text", base, f"\x1b[200~{text}\x1b[201~", 0.0),
+                ("enter", base, "\r", 0.1),
+            ],
         )
-        if p1.returncode != 0:
-            return {"ok": False, "error": f"wezterm send-text failed: {p1.stderr.strip()}"}
-        time.sleep(0.1)
-        p2 = subprocess.run(
-            ["wezterm", "cli", "send-text", "--pane-id", pane_id, "--no-paste"],
-            input="\r",
-            text=True,
-            capture_output=True,
-            timeout=5,
-            check=False,
-        )
-        if p2.returncode != 0:
-            return {"ok": False, "error": f"wezterm enter failed: {p2.stderr.strip()}"}
-        return {"ok": True, "mode": "live", "terminal": "wezterm", "window_id": pane_id}
 
 
 ADAPTERS: dict[str, TerminalAdapter] = {
@@ -360,20 +262,20 @@ ADAPTERS: dict[str, TerminalAdapter] = {
 
 
 def _session_superseded_in_window(sess: dict[str, Any], all_sessions: dict[str, Any]) -> bool:
-    """Return True if a newer live session took over the same (terminal, window_id)."""
-    term = sess.get("terminal")
-    win_id = sess.get("window_id")
+    """Return True if a newer live session took over the same `(terminal, window_id)`."""
+    term, win_id = sess.get("terminal"), sess.get("window_id")
     if not term or not win_id or term == "unknown":
         return False
     my_ts = float(sess.get("updated_at", 0.0))
     my_key = session_key(str(sess.get("agent", "")), str(sess.get("convo_id", "")))
-    for k, other in all_sessions.items():
-        if k == my_key:
-            continue
-        if other.get("terminal") == term and other.get("window_id") == win_id:
-            if float(other.get("updated_at", 0.0)) > my_ts and pid_alive(other.get("pid")):
-                return True
-    return False
+    return any(
+        k != my_key
+        and other.get("terminal") == term
+        and other.get("window_id") == win_id
+        and float(other.get("updated_at", 0.0)) > my_ts
+        and pid_alive(other.get("pid"))
+        for k, other in all_sessions.items()
+    )
 
 
 def preflight_target(
@@ -383,6 +285,7 @@ def preflight_target(
     state: dict[str, Any],
 ) -> dict[str, Any]:
     """Evaluate the 3-branch dispatch matrix without mutating issues."""
+    del repo_root
     sessions = state.get("sessions", {})
     sess = sessions.get(session_key(agent, convo_id))
 
@@ -399,12 +302,7 @@ def preflight_target(
         term_name = str(sess.get("terminal", "unknown"))
         adapter = ADAPTERS.get(term_name)
         if adapter is not None and adapter.is_alive(sess):
-            return {
-                "ok": True,
-                "mode": "live",
-                "adapter": adapter.name,
-                "session": sess,
-            }
+            return {"ok": True, "mode": "live", "adapter": adapter.name, "session": sess}
         return {
             "ok": False,
             "error": (
@@ -414,10 +312,7 @@ def preflight_target(
         }
 
     if agent != "agy":
-        return {
-            "ok": False,
-            "error": f"Headless dispatch is currently implemented for 'agy' only (got '{agent}').",
-        }
+        return {"ok": False, "error": f"Headless dispatch is currently implemented for 'agy' only (got '{agent}')."}
     return {"ok": True, "mode": "headless"}
 
 
@@ -430,91 +325,49 @@ def dispatch_target(
     records: list[IssueRecord],
 ) -> dict[str, Any]:
     """Execute live PTY kick or headless `agy --resume` dispatch."""
+    del records
     mode = preflight.get("mode")
     if mode == "live":
         adapter_name = str(preflight.get("adapter", ""))
         adapter = ADAPTERS.get(adapter_name)
-        if adapter is None:
-            return {"ok": False, "error": f"Unknown adapter '{adapter_name}'"}
-        return adapter.send(preflight["session"], prompt)
+        return adapter.send(preflight["session"], prompt) if adapter else {"ok": False, "error": f"Unknown adapter '{adapter_name}'"}
 
-    if mode == "headless":
-        if agent != "agy":
-            return {"ok": False, "error": f"Unsupported headless agent: {agent}"}
-        logs_dir = munchkin_dir(repo_root) / ".logs"
-        logs_dir.mkdir(parents=True, exist_ok=True)
-        log_file = logs_dir / f"{convo_id}.log"
-        headless_settings = json.dumps(
-            {
-                "permissions": {
-                    "allow": [
-                        "mcp(munchkin_munchkin/munchkin_create_issue)",
-                        "mcp(munchkin_munchkin/munchkin_list_issues)",
-                        "mcp(munchkin_munchkin/munchkin_search_issues)",
-                        "mcp(munchkin_munchkin/munchkin_get_issue)",
-                        "mcp(munchkin_munchkin/munchkin_update_staging)",
-                        "mcp(munchkin_munchkin/munchkin_sync_comments)",
-                        "mcp(munchkin_munchkin/munchkin_reply_consult)",
-                        "mcp(munchkin_munchkin/munchkin_log_reply)",
-                    ]
-                }
-            }
-        )
-        cmd = [
-            "agy",
-            "--resume",
-            convo_id,
-            "-p",
-            prompt,
-            "--mode",
-            "accept-edits",
-            "--settings",
-            headless_settings,
-            "--output-format",
-            "text",
-        ]
-        if os.environ.get("MUNCHKIN_HEADLESS_SKIP_PERMISSIONS") == "1":
-            cmd.append("--dangerously-skip-permissions")
-        child_env = dict(os.environ)
-        for var in (
-            "TMUX",
-            "TMUX_PANE",
-            "KITTY_WINDOW_ID",
-            "KITTY_LISTEN_ON",
-            "WEZTERM_PANE",
-            "ANTIGRAVITY_CONVERSATION_ID",
-        ):
-            child_env.pop(var, None)
-        child_env["MUNCHKIN_HEADLESS"] = "1"
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(repo_root),
-                env=child_env,
-                capture_output=True,
-                text=True,
-                timeout=300,
-                check=False,
-            )
-        except OSError as exc:
-            return {"ok": False, "mode": "headless", "error": f"Failed to run agy: {exc}"}
-        except subprocess.TimeoutExpired:
-            return {"ok": False, "mode": "headless", "error": "Headless agy run timed out after 300s"}
+    if mode != "headless":
+        return {"ok": False, "error": f"Invalid dispatch mode: {mode}"}
+    if agent != "agy":
+        return {"ok": False, "error": f"Unsupported headless agent: {agent}"}
 
-        log_body = f"$ {' '.join(cmd)}\nexit={proc.returncode}\n--- STDOUT ---\n{proc.stdout}\n--- STDERR ---\n{proc.stderr}\n"
-        log_file.write_text(log_body, encoding="utf-8")
-        stderr_lower = (proc.stderr or "").lower()
-        if proc.returncode != 0 or "auto-denied" in stderr_lower or "no output produced" in stderr_lower:
-            return {
-                "ok": False,
-                "mode": "headless",
-                "error": f"agy --resume failed or auto-denied a tool (exit {proc.returncode}). See {log_file}",
-                "log_file": str(log_file),
-            }
+    logs_dir = munchkin_dir(repo_root) / ".logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    log_file = logs_dir / f"{convo_id}.log"
+    headless_settings = json.dumps({"permissions": {"allow": [f"mcp(munchkin_munchkin/munchkin_{t})" for t in _HEADLESS_ALLOW_TOOLS]}})
+    cmd = ["agy", "--resume", convo_id, "-p", prompt, "--mode", "accept-edits", "--settings", headless_settings, "--output-format", "text"]
+    if os.environ.get("MUNCHKIN_HEADLESS_SKIP_PERMISSIONS") == "1":
+        cmd.append("--dangerously-skip-permissions")
+    child_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"TMUX", "TMUX_PANE", "KITTY_WINDOW_ID", "KITTY_LISTEN_ON", "WEZTERM_PANE", "ANTIGRAVITY_CONVERSATION_ID"}
+    }
+    child_env["MUNCHKIN_HEADLESS"] = "1"
+
+    try:
+        proc = subprocess.run(cmd, cwd=str(repo_root), env=child_env, capture_output=True, text=True, timeout=300, check=False)
+    except OSError as exc:
+        return {"ok": False, "mode": "headless", "error": f"Failed to run agy: {exc}"}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "mode": "headless", "error": "Headless agy run timed out after 300s"}
+
+    log_file.write_text(
+        f"$ {' '.join(cmd)}\nexit={proc.returncode}\n--- STDOUT ---\n{proc.stdout}\n--- STDERR ---\n{proc.stderr}\n",
+        encoding="utf-8",
+    )
+    stderr_lower = (proc.stderr or "").lower()
+    if proc.returncode != 0 or "auto-denied" in stderr_lower or "no output produced" in stderr_lower:
         return {
-            "ok": True,
+            "ok": False,
             "mode": "headless",
+            "error": f"agy --resume failed or auto-denied a tool (exit {proc.returncode}). See {log_file}",
             "log_file": str(log_file),
         }
-
-    return {"ok": False, "error": f"Invalid dispatch mode: {mode}"}
+    return {"ok": True, "mode": "headless", "log_file": str(log_file)}

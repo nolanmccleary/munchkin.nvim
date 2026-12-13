@@ -13,32 +13,21 @@ local function is_sidebar_win(win)
   if not vim.api.nvim_win_is_valid(win) then
     return false
   end
-  local buf = vim.api.nvim_win_get_buf(win)
-  return SIDEBAR_FILETYPES[vim.bo[buf].filetype] == true
+  return SIDEBAR_FILETYPES[vim.bo[vim.api.nvim_win_get_buf(win)].filetype] == true
 end
 
-local function compute_lhs_width(win, explicit_width)
+local function compute_width(win, explicit_width)
   if explicit_width and explicit_width > 0 then
     return explicit_width
   end
-  local cur_w = vim.api.nvim_win_get_width(win or 0)
-  return math.max(35, math.floor(cur_w / 2))
-end
-
-local function sort_wins_lr(wins)
-  table.sort(wins, function(a, b)
-    local pa = vim.api.nvim_win_get_position(a)
-    local pb = vim.api.nvim_win_get_position(b)
-    if pa[2] == pb[2] then
-      return pa[1] < pb[1]
-    end
-    return pa[2] < pb[2]
-  end)
-  return wins
+  return math.max(35, math.floor(vim.api.nvim_win_get_width(win or 0) / 2))
 end
 
 local function pick_target_window(candidates)
-  sort_wins_lr(candidates)
+  table.sort(candidates, function(a, b)
+    local pa, pb = vim.api.nvim_win_get_position(a), vim.api.nvim_win_get_position(b)
+    return (pa[2] == pb[2]) and (pa[1] < pb[1]) or (pa[2] < pb[2])
+  end)
   if #candidates == 0 then
     return nil
   end
@@ -54,36 +43,26 @@ local function pick_target_window(candidates)
   end
   vim.notify("Pick target → " .. table.concat(msg, "  |  "), vim.log.levels.INFO)
 
-  local c = tostring(vim.fn.getcharstr() or ""):upper()
-  local idx = letters:find(c, 1, true)
-  if not idx or idx > #candidates then
-    return nil
-  end
-  return candidates[idx]
+  local idx = letters:find(tostring(vim.fn.getcharstr() or ""):upper(), 1, true)
+  return (idx and idx <= #candidates) and candidates[idx] or nil
 end
 
-local function open_side_vsplit(side, buf, width)
-  local orig_win = vim.api.nvim_get_current_win()
-  local target_w = compute_lhs_width(orig_win, width)
-  local prev_sr = vim.o.splitright
-  vim.o.splitright = (side == "right")
-  vim.cmd((side == "right") and "rightbelow vsplit" or "leftabove vsplit")
-  vim.o.splitright = prev_sr
-
-  local new_win = vim.api.nvim_get_current_win()
-  if buf and vim.api.nvim_buf_is_valid(buf) then
-    vim.api.nvim_win_set_buf(new_win, buf)
+local function open_side_vsplit(side, buf, width, anchor_win)
+  local orig_win = (anchor_win and vim.api.nvim_win_is_valid(anchor_win)) and anchor_win or vim.api.nvim_get_current_win()
+  local target_buf = (buf and vim.api.nvim_buf_is_valid(buf)) and buf or vim.api.nvim_win_get_buf(orig_win)
+  local new_win = vim.api.nvim_open_win(target_buf, true, { split = side, win = orig_win })
+  if width ~= false then
+    pcall(vim.api.nvim_win_set_width, new_win, compute_width(orig_win, width))
   end
-  pcall(vim.api.nvim_win_set_width, new_win, target_w)
   return new_win
 end
 
-function M.open_lhs_vsplit(buf, width)
-  return open_side_vsplit("left", buf, width)
+function M.open_lhs_vsplit(buf, width, anchor_win)
+  return open_side_vsplit("left", buf, width, anchor_win)
 end
 
-function M.open_rhs_vsplit(buf, width)
-  return open_side_vsplit("right", buf, width)
+function M.open_rhs_vsplit(buf, width, anchor_win)
+  return open_side_vsplit("right", buf, width, anchor_win)
 end
 
 function M.open_file(path, mode, opts)
@@ -107,7 +86,6 @@ function M.open_file(path, mode, opts)
   else
     target = pick_target_window(candidates)
   end
-
   if not target then
     return nil
   end

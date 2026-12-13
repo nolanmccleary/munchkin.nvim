@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 from .yaml_io import atomic_write_text
 
@@ -53,6 +54,30 @@ This repository uses **Munchkin** to coordinate issue tracking, staged fixes, an
 """
 
 
+def _write_json(path: Path, data: Any) -> None:
+    atomic_write_text(path, json.dumps(data, indent=2) + "\n")
+
+
+def _strip_marker_block(text: str, start_marker: str, end_marker: str) -> str:
+    pattern = re.compile(
+        r"(?:\r?\n)?" + re.escape(start_marker) + r".*?" + re.escape(end_marker) + r"(?:\r?\n)?",
+        flags=re.DOTALL,
+    )
+    stripped = re.sub(pattern, "\n", text)
+    if stripped == "\n":
+        return ""
+    return stripped.lstrip("\n") if text.startswith(start_marker) else stripped
+
+
+def _strip_file_markers(path: Path | None, start_marker: str, end_marker: str) -> None:
+    if path is None or not path.is_file():
+        return
+    existing = path.read_text(encoding="utf-8")
+    cleaned = _strip_marker_block(existing, start_marker, end_marker)
+    if cleaned != existing:
+        atomic_write_text(path, cleaned)
+
+
 def _git_exclude_path(repo_root: Path) -> Path | None:
     """Resolve `.git/info/exclude` (works for standard repos and git worktrees)."""
     git_entry = repo_root / ".git"
@@ -68,14 +93,10 @@ def _git_exclude_path(repo_root: Path) -> Path | None:
         )
         if proc.returncode == 0 and proc.stdout.strip():
             resolved = Path(proc.stdout.strip())
-            if not resolved.is_absolute():
-                resolved = repo_root / resolved
-            return resolved
+            return resolved if resolved.is_absolute() else (repo_root / resolved)
     except OSError:
         pass
-    if git_entry.is_dir():
-        return git_entry / "info" / "exclude"
-    return None
+    return (git_entry / "info" / "exclude") if git_entry.is_dir() else None
 
 
 def add_git_excludes(repo_root: Path) -> None:
@@ -83,43 +104,17 @@ def add_git_excludes(repo_root: Path) -> None:
     exclude_path = _git_exclude_path(repo_root)
     if exclude_path is None:
         return
-
     existing = exclude_path.read_text(encoding="utf-8") if exclude_path.exists() else ""
     cleaned = _strip_marker_block(existing, GIT_EXCLUDE_START, GIT_EXCLUDE_END)
-    block = "\n".join(
-        [
-            GIT_EXCLUDE_START,
-            ".munchkin/",
-            ".agents/plugins/munchkin/",
-            GIT_EXCLUDE_END,
-        ]
-    )
     if cleaned and not cleaned.endswith("\n"):
         cleaned += "\n"
-    new_content = f"{cleaned}{block}\n"
-    atomic_write_text(exclude_path, new_content)
+    block = "\n".join((GIT_EXCLUDE_START, ".munchkin/", ".agents/plugins/munchkin/", GIT_EXCLUDE_END))
+    atomic_write_text(exclude_path, f"{cleaned}{block}\n")
 
 
 def remove_git_excludes(repo_root: Path) -> None:
     """Remove Munchkin's managed block from `.git/info/exclude`."""
-    exclude_path = _git_exclude_path(repo_root)
-    if exclude_path is None or not exclude_path.exists():
-        return
-    existing = exclude_path.read_text(encoding="utf-8")
-    cleaned = _strip_marker_block(existing, GIT_EXCLUDE_START, GIT_EXCLUDE_END)
-    if cleaned != existing:
-        atomic_write_text(exclude_path, cleaned)
-
-
-def _strip_marker_block(text: str, start_marker: str, end_marker: str) -> str:
-    pattern = re.compile(
-        r"(?:\r?\n)?" + re.escape(start_marker) + r".*?" + re.escape(end_marker) + r"(?:\r?\n)?",
-        flags=re.DOTALL,
-    )
-    stripped = re.sub(pattern, "\n", text)
-    if stripped == "\n":
-        return ""
-    return stripped.lstrip("\n") if text.startswith(start_marker) else stripped
+    _strip_file_markers(_git_exclude_path(repo_root), GIT_EXCLUDE_START, GIT_EXCLUDE_END)
 
 
 def install_agy_plugin(repo_root: Path, munchkin_root: Path, python_exe: str | None = None) -> Path:
@@ -130,73 +125,34 @@ def install_agy_plugin(repo_root: Path, munchkin_root: Path, python_exe: str | N
     rules_dir = plugin_dir / "rules"
     rules_dir.mkdir(parents=True, exist_ok=True)
 
-    # plugin.json
-    atomic_write_text(
-        plugin_dir / "plugin.json",
-        json.dumps({"name": "munchkin"}, indent=2) + "\n",
-    )
-
-    # mcp_config.json
-    mcp_cfg = {
-        "mcpServers": {
-            "munchkin": {
-                "command": py,
-                "args": ["-m", "munchkin.cli", "mcp", "--repo", str(repo_root.resolve())],
-                "env": {
-                    "PYTHONPATH": str(py_path),
-                },
-            }
-        }
-    }
-    atomic_write_text(
+    _write_json(plugin_dir / "plugin.json", {"name": "munchkin"})
+    _write_json(
         plugin_dir / "mcp_config.json",
-        json.dumps(mcp_cfg, indent=2) + "\n",
+        {
+            "mcpServers": {
+                "munchkin": {
+                    "command": py,
+                    "args": ["-m", "munchkin.cli", "mcp", "--repo", str(repo_root.resolve())],
+                    "env": {"PYTHONPATH": str(py_path)},
+                }
+            }
+        },
     )
 
-    # hooks.json
-    def hook_cmd(event_name: str) -> str:
-        return (
-            f"PYTHONPATH={shlex.quote(str(py_path))} "
-            f"{shlex.quote(py)} -m munchkin.cli hook {shlex.quote(event_name)}"
-        )
+    from . import hooks
 
-    hooks_cfg = {
-        "munchkin": {
-            "SessionStart": [
-                {"type": "command", "command": hook_cmd("SessionStart"), "timeout": 5},
-            ],
-            "PreToolUse": [
-                {
-                    "matcher": "*",
-                    "hooks": [
-                        {"type": "command", "command": hook_cmd("PreToolUse"), "timeout": 5},
-                    ],
-                }
-            ],
-            "PostToolUse": [
-                {
-                    "matcher": "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file",
-                    "hooks": [
-                        {"type": "command", "command": hook_cmd("PostToolUse"), "timeout": 5},
-                    ],
-                }
-            ],
-            "PreInvocation": [
-                {"type": "command", "command": hook_cmd("PreInvocation"), "timeout": 5},
-            ],
-            "Stop": [
-                {"type": "command", "command": hook_cmd("Stop"), "timeout": 5},
-            ],
-        }
+    matchers = {
+        "PreToolUse": "*",
+        "PostToolUse": "|".join(sorted(hooks.FILE_WRITE_TOOLS)),
     }
-    atomic_write_text(
-        plugin_dir / "hooks.json",
-        json.dumps(hooks_cfg, indent=2) + "\n",
-    )
 
-    # rules/AGENTS.md
+    def _hook_entry(ev: str) -> list[dict[str, Any]]:
+        item = {"type": "command", "command": f"PYTHONPATH={shlex.quote(str(py_path))} {shlex.quote(py)} -m munchkin.cli hook {shlex.quote(ev)}", "timeout": 5}
+        matcher = matchers.get(ev)
+        return [{"matcher": matcher, "hooks": [item]}] if matcher else [item]
+
+    _write_json(plugin_dir / "hooks.json", {"munchkin": {ev: _hook_entry(ev) for ev in hooks.HOOK_EVENTS}})
     atomic_write_text(rules_dir / "AGENTS.md", AGENTS_RULES_CONTENT)
-
     return plugin_dir
 
 
@@ -206,23 +162,14 @@ def clear_plugin_and_markers(repo_root: Path) -> None:
     if plugin_dir.exists():
         shutil.rmtree(plugin_dir)
 
-    # Clean up empty parent directories we created if nothing else is in them
     for rel in (Path(".agents") / "plugins", Path(".agents")):
         candidate = repo_root / rel
         if candidate.is_dir() and not any(candidate.iterdir()):
             candidate.rmdir()
 
     remove_git_excludes(repo_root)
+    _strip_file_markers(repo_root / "AGENTS.md", AGENTS_MD_START, AGENTS_MD_END)
 
-    # Surgical cleanup if root AGENTS.md has Munchkin markers (never delete AGENTS.md)
-    root_agents_md = repo_root / "AGENTS.md"
-    if root_agents_md.is_file():
-        existing = root_agents_md.read_text(encoding="utf-8")
-        cleaned = _strip_marker_block(existing, AGENTS_MD_START, AGENTS_MD_END)
-        if cleaned != existing:
-            atomic_write_text(root_agents_md, cleaned)
-
-    # Surgical cleanup if .agents/hooks.json has munchkin* keys (never delete user hooks)
     shared_hooks = repo_root / ".agents" / "hooks.json"
     if shared_hooks.is_file():
         try:
@@ -230,8 +177,6 @@ def clear_plugin_and_markers(repo_root: Path) -> None:
         except (OSError, json.JSONDecodeError):
             return
         if isinstance(data, dict):
-            removed = [k for k in list(data.keys()) if k == "munchkin" or k.startswith("munchkin-")]
-            if removed:
-                for k in removed:
-                    del data[k]
-                atomic_write_text(shared_hooks, json.dumps(data, indent=2) + "\n")
+            filtered = {k: v for k, v in data.items() if k != "munchkin" and not k.startswith("munchkin-")}
+            if len(filtered) != len(data):
+                _write_json(shared_hooks, filtered)

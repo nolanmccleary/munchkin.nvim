@@ -17,7 +17,7 @@ See [PROTOCOL.md](PROTOCOL.md) for the complete specification and [AGENTS.md](AG
 - `:MunchkinClear[!]` — Destroy Munchkin state and plugin bundle cleanly (without deleting user `AGENTS.md` or user hooks).
 - `:MunchkinStatus` — Show environment state, live sessions, and issue counts.
 - `:MunchkinIssue` — Open the interactive floating issue composer (select a known agent session with `<Space>`, write a description, and press `<CR>` to kick it to the agent to investigate and spec via `munchkin_create_issue`).
-- `:MunchkinIssues [pending|staged|fixed]` — Open the two-pane interactive issue UI (LHS columns via `<Left>`/`<Right>`, `<Space>` dropdown with `[ ] Stage`/`Approve`/`Re-stage` + `Convo history`, `<CR>` on issue opens RHS card, `<CR>` on `Convo history` opens scrollable interactive issue chat thread, `c` batched submit).
+- `:MunchkinIssues [pending|staged|fixed]` — Open the two-pane interactive issue UI (LHS columns via `<Left>`/`<Right>`, `<Space>` shorthand to queue `Stage`/`Approve`/`Re-stage`, `<CR>` opens RHS card with an inline expandable `Conversation` section for scrolling issue history & sending messages via `<CR>`, `c` batched submit).
 - `:MunchkinBoard` — Alias for `:MunchkinIssues`.
 - `:MunchkinDiff [id]` — Open a working-tree `git diff` scratch buffer on the RHS scoped to an issue's `files_touched`.
 

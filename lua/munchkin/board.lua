@@ -18,9 +18,8 @@ local S = {
   data = nil,
   tab_idx = 1,
   selected_id = nil,
-  expanded_id = nil,
-  lhs_cursor_kind = "issue",
-  rhs_mode = "card",
+  convo_expanded = false,
+  rhs_in_history_scroll = false,
   lhs_buf = nil,
   rhs_buf = nil,
   lhs_win = nil,
@@ -185,12 +184,8 @@ local function ensure_draft(iss)
     d = {
       primary = false,
       drop = false,
-      comment = tostring(iss.staging_comments or ""),
-      orig_comment = tostring(iss.staging_comments or ""),
     }
     S.drafts[iss.id] = d
-  else
-    d.orig_comment = tostring(iss.staging_comments or "")
   end
   return d
 end
@@ -213,9 +208,6 @@ local function draft_badges(iss)
     else
       table.insert(badges, "RESTAGE")
     end
-  end
-  if trim(d.comment) ~= "" and trim(d.comment) ~= trim(d.orig_comment) then
-    table.insert(badges, "+MSG")
   end
   return badges
 end
@@ -366,10 +358,8 @@ local function queued_count()
   local count = 0
   for iid, d in pairs(S.drafts) do
     local iss = by_id[iid]
-    if iss then
-      if d.drop or d.primary or (iss.bucket == "staged" and trim(d.comment) ~= "" and trim(d.comment) ~= trim(d.orig_comment)) then
-        count = count + 1
-      end
+    if iss and (d.drop or d.primary) then
+      count = count + 1
     end
   end
   return count
@@ -392,19 +382,15 @@ local function reapply_rhs_highlights()
     )
   end
   local z = S.rhs_zones
-  if z then
-    if z.mode == "history" then
-      pcall(vim.api.nvim_buf_add_highlight, S.rhs_buf, NS_RHS, "MunchkinBorder", z.input_footer_line - 1, 0, -1)
+  if z and z.expanded then
+    pcall(vim.api.nvim_buf_add_highlight, S.rhs_buf, NS_RHS, "MunchkinBorder", z.input_footer_line - 1, 0, -1)
+    local drow = z.drop_line - 1
+    if S.rhs_snapshot.drop_hl then
+      pcall(vim.api.nvim_buf_add_highlight, S.rhs_buf, NS_RHS, "MunchkinDrop", drow, 0, -1)
     else
-      pcall(vim.api.nvim_buf_add_highlight, S.rhs_buf, NS_RHS, "MunchkinBorder", z.comment_footer_line - 1, 0, -1)
-      local drow = z.drop_line - 1
-      if S.rhs_snapshot.drop_hl then
-        pcall(vim.api.nvim_buf_add_highlight, S.rhs_buf, NS_RHS, "MunchkinDrop", drow, 0, -1)
-      else
-        pcall(vim.api.nvim_buf_add_highlight, S.rhs_buf, NS_RHS, "MunchkinBoxDim", drow, 2, 5)
-        pcall(vim.api.nvim_buf_add_highlight, S.rhs_buf, NS_RHS, "MunchkinBody", drow, 5, 16)
-        pcall(vim.api.nvim_buf_add_highlight, S.rhs_buf, NS_RHS, "MunchkinMuted", drow, 16, -1)
-      end
+      pcall(vim.api.nvim_buf_add_highlight, S.rhs_buf, NS_RHS, "MunchkinBoxDim", drow, 2, 5)
+      pcall(vim.api.nvim_buf_add_highlight, S.rhs_buf, NS_RHS, "MunchkinBody", drow, 5, 16)
+      pcall(vim.api.nvim_buf_add_highlight, S.rhs_buf, NS_RHS, "MunchkinMuted", drow, 16, -1)
     end
   end
 end
@@ -431,168 +417,16 @@ local function append_card_section(lines, hl_prefix, tab_hl, heading, text, max_
   end
 end
 
-local function render_rhs_history(iss, opts)
-  local keep_cursor = opts and opts.keep_cursor
-  local prev_row = nil
-  if keep_cursor and S.rhs_last_zone == 1 and is_our_win(S.rhs_win, S.rhs_buf) then
-    prev_row = vim.api.nvim_win_get_cursor(S.rhs_win)[1]
-  end
-  local card_w = rhs_card_width()
-  local inner_w = card_w - 4
-  local lines = {}
-  local hl_prefix = {}
-
-  local bucket_label = (iss.bucket == "issues" and "pending") or iss.bucket
-  local tab_hl = (iss.bucket == "issues" and "MunchkinPending")
-    or (iss.bucket == "staged" and "MunchkinStaged")
-    or "MunchkinFixed"
-  local tab_hl_bold = tab_hl .. "Bold"
-
-  local border_h = string.rep("─", card_w - 2)
-  local pill = "● " .. bucket_label:upper()
-  local id_str = string.format("#%d  ", iss.id)
-  local mode_tag = "[Convo History]  "
-  local prefix_w = vim.fn.strdisplaywidth(pill) + 2 + #id_str + #mode_tag
-  local title_w = math.max(12, inner_w - prefix_w)
-  local title_text = trim(iss.title or "") ~= "" and trim(iss.title) or "(untitled)"
-  local title_part = pad_display(title_text, title_w)
-  local extra = math.max(0, inner_w - prefix_w - vim.fn.strdisplaywidth(title_part))
-
-  table.insert(lines, "")
-  push_segments(lines, hl_prefix, { { text = "  ╭" .. border_h .. "╮", group = "MunchkinBorder" } })
-  push_segments(lines, hl_prefix, {
-    { text = "  │ ", group = "MunchkinBorder" },
-    { text = pill, group = tab_hl_bold },
-    { text = "  ", group = nil },
-    { text = id_str, group = "MunchkinMuted" },
-    { text = mode_tag, group = "MunchkinQueued" },
-    { text = title_part .. string.rep(" ", extra), group = "MunchkinTitle" },
-    { text = " │", group = "MunchkinBorder" },
-  })
-  local meta_label = "Owner: "
-  local meta_info = tostring(iss.agent) .. "/" .. tostring(iss.convo_id):sub(1, 8) .. "  ·  Tab scroll/input · i type · <CR> send"
-  local meta_val = clip_display(meta_info, math.max(12, inner_w - #meta_label))
-  local meta_pad = string.rep(" ", math.max(0, inner_w - #meta_label - vim.fn.strdisplaywidth(meta_val)))
-  push_segments(lines, hl_prefix, {
-    { text = "  │ ", group = "MunchkinBorder" },
-    { text = meta_label, group = "MunchkinMuted" },
-    { text = meta_val .. meta_pad, group = "MunchkinMetaVal" },
-    { text = " │", group = "MunchkinBorder" },
-  })
-  push_segments(lines, hl_prefix, { { text = "  ╰" .. border_h .. "╯", group = "MunchkinBorder" } })
-
-  local history = iss.history or {}
-  local history_start_line = #lines + 1
-  if #history == 0 then
-    table.insert(lines, "")
-    push_segments(lines, hl_prefix, {
-      { text = "  │ ", group = "MunchkinBorder" },
-      { text = string.format("No messages for Issue #%d yet. Type below to start a thread.", iss.id), group = "MunchkinMuted" },
-    })
-  else
-    local body_w = card_w - 4
-    for _, msg in ipairs(history) do
-      table.insert(lines, "")
-      local is_user = (msg.role == "user") or (tostring(msg.speaker or "") == "user")
-      local spk_label = is_user and "You" or tostring(msg.speaker or iss.agent)
-      local spk_hl = is_user and "MunchkinCursor" or tab_hl_bold
-      local bar_hl = is_user and "MunchkinCursor" or tab_hl
-      local ts = trim(msg.timestamp or "")
-      local segs = {
-        { text = "  ┃ ", group = bar_hl },
-        { text = spk_label, group = spk_hl },
-      }
-      if ts ~= "" then
-        table.insert(segs, { text = "  " .. ts, group = "MunchkinMuted" })
-      end
-      push_segments(lines, hl_prefix, segs)
-      for _, wline in ipairs(wrap_text(tostring(msg.body or ""), body_w)) do
-        push_segments(lines, hl_prefix, {
-          { text = "  │ ", group = "MunchkinBorder" },
-          { text = wline, group = "MunchkinBody" },
-        })
-      end
-    end
-  end
-  local history_end_line = #lines
-
-  table.insert(lines, "")
-  local ihdr_prefix = string.format("┌─ Message #%d", iss.id)
-  local ihdr_mid = " (i edit · <CR> send · <C-j> newline · Tab history) "
-  local ihdr_trail = string.rep("─", math.max(4, card_w - vim.fn.strdisplaywidth(ihdr_prefix .. ihdr_mid)))
-  local input_header_line = push_segments(lines, hl_prefix, {
-    { text = "  ┌─ ", group = "MunchkinBorder" },
-    { text = string.format("Message #%d", iss.id), group = "MunchkinSection" },
-    { text = ihdr_mid, group = "MunchkinMuted" },
-    { text = ihdr_trail, group = "MunchkinBorder" },
-  })
-
-  local prefix = {}
-  for i = 1, input_header_line do
-    prefix[i] = lines[i]
-  end
-
-  local draft_txt = tostring(S.chat_drafts[iss.id] or "")
-  local input_lines = vim.split(draft_txt, "\n", { plain = true })
-  if #input_lines == 0 then
-    input_lines = { "" }
-  end
-  local input_start_line = #lines + 1
-  for _, il in ipairs(input_lines) do
-    table.insert(lines, il)
-  end
-  local input_end_line = #lines
-
-  table.insert(lines, "  └" .. string.rep("─", card_w - 1))
-  local input_footer_line = #lines
-  table.insert(lines, "")
-
-  local suffix = {}
-  for i = input_footer_line, #lines do
-    table.insert(suffix, lines[i])
-  end
-
-  vim.api.nvim_buf_set_lines(S.rhs_buf, 0, -1, false, lines)
-
-  S.rhs_zones = {
-    mode = "history",
-    issue_id = iss.id,
-    history_start_line = history_start_line,
-    history_end_line = history_end_line,
-    input_header_line = input_header_line,
-    input_start_line = input_start_line,
-    input_end_line = input_end_line,
-    input_footer_line = input_footer_line,
-  }
-  S.rhs_snapshot = {
-    mode = "history",
-    prefix = prefix,
-    suffix = suffix,
-    hl_prefix = hl_prefix,
-  }
-  reapply_rhs_highlights()
-
-  if keep_cursor and prev_row then
-    vim.bo[S.rhs_buf].modifiable = false
-    S.rhs_last_zone = 1
-    if is_our_win(S.rhs_win, S.rhs_buf) then
-      pcall(vim.api.nvim_win_set_cursor, S.rhs_win, { math.max(1, math.min(#lines, prev_row)), 0 })
-    end
-  else
-    vim.bo[S.rhs_buf].modifiable = true
-    S.rhs_last_zone = 2
-    if is_our_win(S.rhs_win, S.rhs_buf) then
-      pcall(vim.api.nvim_win_set_cursor, S.rhs_win, { input_start_line, 0 })
-    end
-  end
-  S.suppress_sync = false
-end
-
 local function render_rhs(opts)
   if not is_valid_buf(S.rhs_buf) then
     return
   end
   apply_highlights()
+
+  local prev_row = nil
+  if opts and opts.keep_cursor and is_our_win(S.rhs_win, S.rhs_buf) then
+    prev_row = vim.api.nvim_win_get_cursor(S.rhs_win)[1]
+  end
 
   local card_w = rhs_card_width()
   local inner_w = card_w - 4
@@ -629,11 +463,6 @@ local function render_rhs(opts)
     S.rhs_zones = nil
     S.rhs_snapshot = nil
     S.suppress_sync = false
-    return
-  end
-
-  if S.rhs_mode == "history" then
-    render_rhs_history(iss, opts)
     return
   end
 
@@ -737,7 +566,7 @@ local function render_rhs(opts)
     { text = " " .. act_trail, group = "MunchkinBorder" },
   })
   push_segments(lines, hl_prefix, {
-    { text = "  ↑/↓ cycle · Space toggle · i comment · c submit · Tab LHS", group = "MunchkinMuted" },
+    { text = "  ↑/↓ cycle · Space toggle · i message · c submit · Tab LHS", group = "MunchkinMuted" },
   })
   table.insert(lines, "")
 
@@ -757,43 +586,134 @@ local function render_rhs(opts)
   end
   table.insert(lines, "")
 
-  local chdr_mid = " (i edit · <CR> send · <C-j> newline · c batch) "
-  local chdr_trail = string.rep("─", math.max(4, card_w - vim.fn.strdisplaywidth("┌─ Comments" .. chdr_mid)))
-  local comment_header_line = push_segments(lines, hl_prefix, {
+  local history = iss.history or {}
+  local h_count = #history
+  if not S.convo_expanded then
+    local convo_line = push_segments(lines, hl_prefix, {
+      { text = "  ▸ ", group = tab_hl },
+      { text = string.format("Conversation (%d)", h_count), group = "MunchkinSection" },
+      { text = "   (↓ to expand & message)", group = "MunchkinMuted" },
+    })
+    table.insert(lines, "")
+
+    local drop_line
+    if d.drop then
+      drop_line = push_segments(lines, hl_prefix, {
+        { text = "  [x] Drop issue   ● queued", group = "MunchkinDrop" },
+      })
+    else
+      drop_line = push_segments(lines, hl_prefix, {
+        { text = "  [ ]", group = "MunchkinBoxDim" },
+        { text = " Drop issue", group = "MunchkinBody" },
+        { text = "   (deletes file)", group = "MunchkinMuted" },
+      })
+    end
+    table.insert(lines, "")
+
+    vim.api.nvim_buf_set_lines(S.rhs_buf, 0, -1, false, lines)
+    vim.api.nvim_buf_clear_namespace(S.rhs_buf, NS_RHS, 0, -1)
+    for _, item in ipairs(hl_prefix) do
+      pcall(vim.api.nvim_buf_add_highlight, S.rhs_buf, NS_RHS, item.group, item.row, item.col_start or 0, item.col_end or -1)
+    end
+
+    S.rhs_zones = {
+      issue_id = iss.id,
+      expanded = false,
+      primary_line = primary_line,
+      convo_line = convo_line,
+      drop_line = drop_line,
+    }
+    S.rhs_snapshot = nil
+    local target_zone = (S.rhs_last_zone == 3) and 3 or 1
+    local target_row = (target_zone == 3) and drop_line or primary_line
+    S.rhs_last_zone = target_zone
+    S.rhs_in_history_scroll = false
+    vim.bo[S.rhs_buf].modifiable = false
+    if is_our_win(S.rhs_win, S.rhs_buf) then
+      pcall(vim.api.nvim_win_set_cursor, S.rhs_win, { target_row, 0 })
+    end
+    S.suppress_sync = false
+    return
+  end
+
+  -- Expanded inline Conversation section (transcript + message input box)
+  local convo_header_line = push_segments(lines, hl_prefix, {
+    { text = "  ▾ ", group = tab_hl },
+    { text = string.format("Conversation (%d)", h_count), group = "MunchkinSection" },
+    { text = "   (↑/↓ scroll · i type · <CR> send · <C-j> newline)", group = "MunchkinMuted" },
+  })
+  local history_start_line = #lines + 1
+  if h_count == 0 then
+    push_segments(lines, hl_prefix, {
+      { text = "  │ ", group = "MunchkinBorder" },
+      { text = string.format("No messages for Issue #%d yet. Type below to start a thread.", iss.id), group = "MunchkinMuted" },
+    })
+  else
+    for _, msg in ipairs(history) do
+      table.insert(lines, "")
+      local is_user = (msg.role == "user") or (tostring(msg.speaker or "") == "user")
+      local spk_label = is_user and "You" or tostring(msg.speaker or iss.agent)
+      local spk_hl = is_user and "MunchkinCursor" or tab_hl_bold
+      local bar_hl = is_user and "MunchkinCursor" or tab_hl
+      local ts = trim(msg.timestamp or "")
+      local segs = {
+        { text = "  ┃ ", group = bar_hl },
+        { text = spk_label, group = spk_hl },
+      }
+      if ts ~= "" then
+        table.insert(segs, { text = "  " .. ts, group = "MunchkinMuted" })
+      end
+      push_segments(lines, hl_prefix, segs)
+      for _, wline in ipairs(wrap_text(tostring(msg.body or ""), body_w)) do
+        push_segments(lines, hl_prefix, {
+          { text = "  │ ", group = "MunchkinBorder" },
+          { text = wline, group = "MunchkinBody" },
+        })
+      end
+    end
+  end
+  local history_end_line = #lines
+
+  table.insert(lines, "")
+  local ihdr_prefix = string.format("┌─ Message #%d", iss.id)
+  local ihdr_mid = " (i edit · <CR> send · <C-j> newline) "
+  local ihdr_trail = string.rep("─", math.max(4, card_w - vim.fn.strdisplaywidth(ihdr_prefix .. ihdr_mid)))
+  local input_header_line = push_segments(lines, hl_prefix, {
     { text = "  ┌─ ", group = "MunchkinBorder" },
-    { text = "Comments", group = "MunchkinSection" },
-    { text = chdr_mid, group = "MunchkinMuted" },
-    { text = chdr_trail, group = "MunchkinBorder" },
+    { text = string.format("Message #%d", iss.id), group = "MunchkinSection" },
+    { text = ihdr_mid, group = "MunchkinMuted" },
+    { text = ihdr_trail, group = "MunchkinBorder" },
   })
 
   local prefix = {}
-  for i = 1, comment_header_line do
+  for i = 1, input_header_line do
     prefix[i] = lines[i]
   end
 
-  local c_lines = vim.split(tostring(d.comment or ""), "\n", { plain = true })
-  if #c_lines == 0 then
-    c_lines = { "" }
+  local draft_txt = tostring(S.chat_drafts[iss.id] or "")
+  local input_lines = vim.split(draft_txt, "\n", { plain = true })
+  if #input_lines == 0 then
+    input_lines = { "" }
   end
-  local comment_start_line = #lines + 1
-  for _, cl in ipairs(c_lines) do
-    table.insert(lines, cl)
+  local input_start_line = #lines + 1
+  for _, il in ipairs(input_lines) do
+    table.insert(lines, il)
   end
-  local comment_end_line = #lines
+  local input_end_line = #lines
 
   table.insert(lines, "  └" .. string.rep("─", card_w - 1))
-  local comment_footer_line = #lines
+  local input_footer_line = #lines
   table.insert(lines, "")
 
   local drop_txt = d.drop
     and "  [x] Drop issue   ● queued"
-    or "  [ ] Drop issue   (deletes file; ignores comments)"
+    or "  [ ] Drop issue   (deletes file)"
   table.insert(lines, drop_txt)
   local drop_line = #lines
   table.insert(lines, "")
 
   local suffix = {}
-  for i = comment_footer_line, #lines do
+  for i = input_footer_line, #lines do
     table.insert(suffix, lines[i])
   end
 
@@ -801,11 +721,15 @@ local function render_rhs(opts)
 
   S.rhs_zones = {
     issue_id = iss.id,
+    expanded = true,
     primary_line = primary_line,
-    comment_header_line = comment_header_line,
-    comment_start_line = comment_start_line,
-    comment_end_line = comment_end_line,
-    comment_footer_line = comment_footer_line,
+    convo_header_line = convo_header_line,
+    history_start_line = history_start_line,
+    history_end_line = history_end_line,
+    input_header_line = input_header_line,
+    input_start_line = input_start_line,
+    input_end_line = input_end_line,
+    input_footer_line = input_footer_line,
     drop_line = drop_line,
   }
   S.rhs_snapshot = {
@@ -813,22 +737,24 @@ local function render_rhs(opts)
     suffix = suffix,
     hl_prefix = hl_prefix,
     drop_hl = d.drop,
-    drop_offset = drop_line - comment_footer_line,
+    drop_offset = drop_line - input_footer_line,
   }
   reapply_rhs_highlights()
 
-  local target_zone = S.rhs_last_zone or 1
-  local target_row = primary_line
-  if target_zone == 2 then
-    target_row = comment_start_line
-  elseif target_zone == 3 then
-    target_row = drop_line
-  end
-  S.rhs_last_zone = target_zone
-  vim.bo[S.rhs_buf].modifiable = (target_zone == 2)
-
-  if is_our_win(S.rhs_win, S.rhs_buf) then
-    pcall(vim.api.nvim_win_set_cursor, S.rhs_win, { target_row, 0 })
+  S.rhs_last_zone = 2
+  if opts and opts.keep_cursor and S.rhs_in_history_scroll and prev_row then
+    vim.bo[S.rhs_buf].modifiable = false
+    if is_our_win(S.rhs_win, S.rhs_buf) then
+      local clamped = math.max(convo_header_line, math.min(history_end_line, prev_row))
+      pcall(vim.api.nvim_win_set_cursor, S.rhs_win, { clamped, 0 })
+    end
+  else
+    S.rhs_in_history_scroll = false
+    vim.bo[S.rhs_buf].modifiable = true
+    local target_row = (opts and opts.cursor_at == "input_end") and input_end_line or input_start_line
+    if is_our_win(S.rhs_win, S.rhs_buf) then
+      pcall(vim.api.nvim_win_set_cursor, S.rhs_win, { target_row, 0 })
+    end
   end
   S.suppress_sync = false
 end
@@ -870,7 +796,7 @@ local function render_lhs()
   push_segments(lines, hl_calls, tab_segs)
 
   push_segments(lines, hl_calls, {
-    { text = " ←/→ col · Space menu · <CR> open · c submit · d diff · R refresh · q quit", group = "MunchkinMuted" },
+    { text = " ←/→ col · Space queue · <CR> open · c submit · d diff · R refresh · q quit", group = "MunchkinMuted" },
   })
   push_segments(lines, hl_calls, {
     { text = " " .. string.rep("─", lhs_panel_width()), group = "MunchkinBorder" },
@@ -891,11 +817,6 @@ local function render_lhs()
   else
     for _, iss in ipairs(items) do
       local is_sel = (iss.id == S.selected_id)
-      local is_expanded = (S.expanded_id == iss.id)
-      if is_sel and not is_expanded then
-        S.lhs_cursor_kind = "issue"
-      end
-      local is_issue_cursor = is_sel and (S.lhs_cursor_kind == "issue")
       local prefix = is_sel and "▸ " or "  "
       local badges = draft_badges(iss)
       local base_str = string.format(
@@ -910,65 +831,23 @@ local function render_lhs()
       local line_str = base_str .. badge_str
       table.insert(lines, line_str)
       local r = #lines
-      S.line_map[r] = { kind = "issue", issue = iss }
+      S.line_map[r] = iss
       if not S.first_row then
         S.first_row = r
       end
       S.last_row = r
-      if is_issue_cursor then
+      if is_sel then
         sel_row = r
       end
-      local base_row_hl = is_issue_cursor and "MunchkinCursor" or (is_sel and tab_hl_bold or tab_hl)
+      local base_row_hl = is_sel and "MunchkinCursor" or tab_hl
       table.insert(hl_calls, { row = r - 1, col_start = 0, col_end = -1, group = base_row_hl })
       if #badges > 0 then
         local d = S.drafts[iss.id]
         if d and d.drop then
           table.insert(hl_calls, { row = r - 1, col_start = #base_str, col_end = -1, group = "MunchkinDrop" })
-        elseif not is_issue_cursor then
+        elseif not is_sel then
           table.insert(hl_calls, { row = r - 1, col_start = #base_str, col_end = -1, group = "MunchkinBadge" })
         end
-      end
-
-      if is_expanded then
-        local d = ensure_draft(iss)
-        local primary_label = (iss.bucket == "issues" and "Stage")
-          or (iss.bucket == "staged" and "Approve")
-          or "Re-stage"
-        local primary_box = d.primary and "[x]" or "[ ]"
-        local cur_toggle = is_sel and (S.lhs_cursor_kind == "toggle_primary")
-        local r1
-        if cur_toggle then
-          r1 = push_segments(lines, hl_calls, {
-            { text = string.format("    ├─ %s %s", primary_box, primary_label), group = "MunchkinCursor" },
-          })
-          sel_row = r1
-        else
-          r1 = push_segments(lines, hl_calls, {
-            { text = "    ├─ ", group = "MunchkinBorder" },
-            { text = primary_box, group = d.primary and tab_hl_bold or "MunchkinBoxDim" },
-            { text = " " .. primary_label, group = d.primary and tab_hl_bold or "MunchkinMuted" },
-          })
-        end
-        S.line_map[r1] = { kind = "toggle_primary", issue = iss }
-        S.last_row = r1
-
-        local h_count = #(iss.history or {})
-        local hist_label = string.format("Convo history (%d)", h_count)
-        local cur_hist = is_sel and (S.lhs_cursor_kind == "open_history")
-        local r2
-        if cur_hist then
-          r2 = push_segments(lines, hl_calls, {
-            { text = "    └─ " .. hist_label, group = "MunchkinCursor" },
-          })
-          sel_row = r2
-        else
-          r2 = push_segments(lines, hl_calls, {
-            { text = "    └─ ", group = "MunchkinBorder" },
-            { text = hist_label, group = (S.rhs_mode == "history" and is_sel) and tab_hl_bold or "MunchkinBody" },
-          })
-        end
-        S.line_map[r2] = { kind = "open_history", issue = iss }
-        S.last_row = r2
       end
     end
   end
@@ -1053,7 +932,7 @@ local function ensure_lhs_open(focus_after)
 end
 
 local function sync_comment_from_rhs()
-  if S.suppress_sync or not is_valid_buf(S.rhs_buf) or not S.rhs_zones or not S.rhs_snapshot then
+  if S.suppress_sync or not is_valid_buf(S.rhs_buf) or not S.rhs_zones or not S.rhs_zones.expanded or not S.rhs_snapshot then
     return
   end
 
@@ -1084,7 +963,6 @@ local function sync_comment_from_rhs()
   end
 
   local iss = S.selected_id and issues_by_id()[S.selected_id] or nil
-  local is_hist = (S.rhs_zones.mode == "history")
   local comment_lines = {}
 
   if prefix_ok and suffix_ok then
@@ -1092,28 +970,17 @@ local function sync_comment_from_rhs()
       table.insert(comment_lines, lines[i])
     end
     if iss then
-      if is_hist then
-        S.chat_drafts[iss.id] = table.concat(comment_lines, "\n")
-      else
-        ensure_draft(iss).comment = table.concat(comment_lines, "\n")
-      end
+      S.chat_drafts[iss.id] = table.concat(comment_lines, "\n")
     end
-    if is_hist then
-      S.rhs_zones.input_header_line = p_len
-      S.rhs_zones.input_start_line = p_len + 1
-      S.rhs_zones.input_end_line = #lines - s_len
-      S.rhs_zones.input_footer_line = #lines - s_len + 1
-    else
-      S.rhs_zones.comment_header_line = p_len
-      S.rhs_zones.comment_start_line = p_len + 1
-      S.rhs_zones.comment_end_line = #lines - s_len
-      S.rhs_zones.comment_footer_line = #lines - s_len + 1
-      S.rhs_zones.drop_line = S.rhs_zones.comment_footer_line + (snap.drop_offset or 1)
-    end
+    S.rhs_zones.input_header_line = p_len
+    S.rhs_zones.input_start_line = p_len + 1
+    S.rhs_zones.input_end_line = #lines - s_len
+    S.rhs_zones.input_footer_line = #lines - s_len + 1
+    S.rhs_zones.drop_line = S.rhs_zones.input_footer_line + (snap.drop_offset or 2)
     reapply_rhs_highlights()
   else
     -- Immutable header/rails were tampered with: recover editable box and restore RHS cleanly.
-    local needle = is_hist and "┌─ Message #" or "┌─ Comments"
+    local needle = "┌─ Message #"
     local h_idx, f_idx = nil, nil
     for i, ln in ipairs(lines) do
       if not h_idx and ln:find(needle, 1, true) then
@@ -1132,14 +999,10 @@ local function sync_comment_from_rhs()
         comment_lines = { "" }
       end
       if iss then
-        if is_hist then
-          S.chat_drafts[iss.id] = table.concat(comment_lines, "\n")
-        else
-          ensure_draft(iss).comment = table.concat(comment_lines, "\n")
-        end
+        S.chat_drafts[iss.id] = table.concat(comment_lines, "\n")
       end
     else
-      local fallback = is_hist and (iss and S.chat_drafts[iss.id] or "") or (iss and ensure_draft(iss).comment or "")
+      local fallback = iss and S.chat_drafts[iss.id] or ""
       comment_lines = vim.split(fallback, "\n", { plain = true })
       if #comment_lines == 0 then
         comment_lines = { "" }
@@ -1163,32 +1026,21 @@ local function sync_comment_from_rhs()
     vim.api.nvim_buf_set_lines(S.rhs_buf, 0, -1, false, rebuilt)
     vim.bo[S.rhs_buf].modifiable = was_mod
 
-    if is_hist then
-      S.rhs_zones.input_header_line = p_len
-      S.rhs_zones.input_start_line = p_len + 1
-      S.rhs_zones.input_end_line = p_len + #comment_lines
-      S.rhs_zones.input_footer_line = p_len + #comment_lines + 1
-    else
-      S.rhs_zones.comment_header_line = p_len
-      S.rhs_zones.comment_start_line = p_len + 1
-      S.rhs_zones.comment_end_line = p_len + #comment_lines
-      S.rhs_zones.comment_footer_line = p_len + #comment_lines + 1
-      S.rhs_zones.drop_line = S.rhs_zones.comment_footer_line + (snap.drop_offset or 1)
-    end
+    S.rhs_zones.input_header_line = p_len
+    S.rhs_zones.input_start_line = p_len + 1
+    S.rhs_zones.input_end_line = p_len + #comment_lines
+    S.rhs_zones.input_footer_line = p_len + #comment_lines + 1
+    S.rhs_zones.drop_line = S.rhs_zones.input_footer_line + (snap.drop_offset or 2)
     reapply_rhs_highlights()
 
     if is_our_win(S.rhs_win, S.rhs_buf) then
-      local lo = is_hist and S.rhs_zones.input_start_line or S.rhs_zones.comment_start_line
-      local hi = is_hist and S.rhs_zones.input_end_line or S.rhs_zones.comment_end_line
+      local lo = S.rhs_zones.input_start_line
+      local hi = S.rhs_zones.input_end_line
       local cur = vim.api.nvim_win_get_cursor(S.rhs_win)
       local clamped = math.max(lo, math.min(hi, cur[1]))
       pcall(vim.api.nvim_win_set_cursor, S.rhs_win, { clamped, cur[2] })
     end
     S.suppress_sync = false
-  end
-
-  if not is_hist and S.rhs_last_zone == 2 and is_valid_buf(S.lhs_buf) then
-    render_lhs()
   end
 end
 
@@ -1207,8 +1059,8 @@ local function on_lhs_cursor_moved()
 
   local row = vim.api.nvim_win_get_cursor(S.lhs_win)[1]
   local clamped = math.max(S.first_row, math.min(S.last_row, row))
-  local entry = S.line_map[clamped]
-  if not entry or not entry.issue then
+  local iss = S.line_map[clamped]
+  if not iss then
     return
   end
   if clamped ~= row then
@@ -1217,26 +1069,16 @@ local function on_lhs_cursor_moved()
     S.suppress_sync = false
   end
 
-  local iss = entry.issue
-  local prev_kind = S.lhs_cursor_kind
   if iss.id ~= S.selected_id then
     S.selected_id = iss.id
-    S.expanded_id = nil
-    S.lhs_cursor_kind = "issue"
-    S.rhs_mode = "card"
+    S.convo_expanded = false
     S.rhs_last_zone = 1
+    S.rhs_in_history_scroll = false
     if rhs_missing then
       ensure_rhs_open(false)
     end
     render_lhs()
     render_rhs()
-  elseif entry.kind ~= prev_kind then
-    S.lhs_cursor_kind = entry.kind
-    if rhs_missing then
-      ensure_rhs_open(false)
-      render_rhs()
-    end
-    render_lhs()
   elseif rhs_missing then
     ensure_rhs_open(false)
     render_rhs()
@@ -1254,58 +1096,19 @@ local function on_rhs_cursor_moved()
   end
 
   local mode = vim.api.nvim_get_mode().mode
-  if z.mode == "history" then
-    if mode:sub(1, 1) == "i" then
-      sync_comment_from_rhs()
-      z = S.rhs_zones
-      if not z or z.mode ~= "history" then
-        return
-      end
-      local pos = vim.api.nvim_win_get_cursor(S.rhs_win)
-      local clamped = math.max(z.input_start_line, math.min(z.input_end_line, pos[1]))
-      S.rhs_last_zone = 2
-      vim.bo[S.rhs_buf].modifiable = true
-      if clamped ~= pos[1] then
-        S.suppress_sync = true
-        pcall(vim.api.nvim_win_set_cursor, S.rhs_win, { clamped, pos[2] })
-        S.suppress_sync = false
-      end
+  if mode:sub(1, 1) == "i" then
+    if not z.expanded then
       return
     end
-    local row = vim.api.nvim_win_get_cursor(S.rhs_win)[1]
-    local target_zone, target_row = 1, row
-    if row > z.input_end_line then
-      target_zone, target_row = 2, z.input_end_line
-    elseif row == z.input_header_line then
-      if S.rhs_last_zone == 1 then
-        target_zone, target_row = 2, z.input_start_line
-      else
-        target_zone, target_row = 1, z.history_end_line
-      end
-    elseif row >= z.input_start_line and row <= z.input_end_line then
-      target_zone, target_row = 2, row
-    else
-      target_zone, target_row = 1, row
-    end
-    S.rhs_last_zone = target_zone
-    vim.bo[S.rhs_buf].modifiable = (target_zone == 2)
-    if target_row ~= row then
-      S.suppress_sync = true
-      pcall(vim.api.nvim_win_set_cursor, S.rhs_win, { target_row, 0 })
-      S.suppress_sync = false
-    end
-    return
-  end
-
-  if mode:sub(1, 1) == "i" then
     sync_comment_from_rhs()
     z = S.rhs_zones
-    if not z or z.mode == "history" then
+    if not z or not z.expanded then
       return
     end
     local pos = vim.api.nvim_win_get_cursor(S.rhs_win)
-    local clamped = math.max(z.comment_start_line, math.min(z.comment_end_line, pos[1]))
+    local clamped = math.max(z.input_start_line, math.min(z.input_end_line, pos[1]))
     S.rhs_last_zone = 2
+    S.rhs_in_history_scroll = false
     vim.bo[S.rhs_buf].modifiable = true
     if clamped ~= pos[1] then
       S.suppress_sync = true
@@ -1316,39 +1119,74 @@ local function on_rhs_cursor_moved()
   end
 
   local row = vim.api.nvim_win_get_cursor(S.rhs_win)[1]
-  local prev = S.rhs_last_zone or 1
-  local target_zone, target_row
-
-  if row == z.primary_line then
-    target_zone, target_row = 1, z.primary_line
-  elseif row >= z.comment_start_line and row <= z.comment_end_line then
-    target_zone, target_row = 2, row
-  elseif row == z.drop_line then
-    target_zone, target_row = 3, z.drop_line
-  else
-    if prev == 1 then
-      if row < z.primary_line then
-        target_zone, target_row = 3, z.drop_line
-      else
-        target_zone, target_row = 2, z.comment_start_line
-      end
-    elseif prev == 2 then
-      if row < z.comment_start_line then
-        target_zone, target_row = 1, z.primary_line
-      else
-        target_zone, target_row = 3, z.drop_line
-      end
+  if not z.expanded then
+    local prev = S.rhs_last_zone or 1
+    if row == z.primary_line then
+      S.rhs_last_zone = 1
+      vim.bo[S.rhs_buf].modifiable = false
+      return
+    elseif row == z.drop_line then
+      S.rhs_last_zone = 3
+      vim.bo[S.rhs_buf].modifiable = false
+      return
+    elseif prev == 1 and row < z.primary_line then
+      S.rhs_last_zone = 3
+      vim.bo[S.rhs_buf].modifiable = false
+      S.suppress_sync = true
+      pcall(vim.api.nvim_win_set_cursor, S.rhs_win, { z.drop_line, 0 })
+      S.suppress_sync = false
+      return
+    elseif prev == 3 and row > z.drop_line then
+      S.rhs_last_zone = 1
+      vim.bo[S.rhs_buf].modifiable = false
+      S.suppress_sync = true
+      pcall(vim.api.nvim_win_set_cursor, S.rhs_win, { z.primary_line, 0 })
+      S.suppress_sync = false
+      return
     else
-      if row < z.drop_line then
-        target_zone, target_row = 2, z.comment_end_line
-      else
-        target_zone, target_row = 1, z.primary_line
-      end
+      -- Entered Zone 2 (`Conversation`): auto-expand inline transcript + message box
+      S.convo_expanded = true
+      S.rhs_last_zone = 2
+      S.rhs_in_history_scroll = false
+      render_rhs({ cursor_at = (prev == 3) and "input_end" or "input_start" })
+      return
     end
   end
 
-  S.rhs_last_zone = target_zone
-  vim.bo[S.rhs_buf].modifiable = (target_zone == 2)
+  -- Expanded Zone 2 (`Conversation`): auto-collapse when moving back to Zone 1 or Zone 3
+  if row < z.convo_header_line then
+    S.convo_expanded = false
+    S.rhs_last_zone = 1
+    S.rhs_in_history_scroll = false
+    render_rhs()
+    return
+  elseif row > z.input_end_line then
+    S.convo_expanded = false
+    S.rhs_last_zone = 3
+    S.rhs_in_history_scroll = false
+    render_rhs()
+    return
+  end
+
+  local target_row = row
+  local in_scroll = false
+  if row > z.history_end_line and row < z.input_start_line then
+    if S.rhs_in_history_scroll then
+      target_row = z.input_start_line
+      in_scroll = false
+    else
+      target_row = z.history_end_line
+      in_scroll = true
+    end
+  elseif row >= z.input_start_line and row <= z.input_end_line then
+    in_scroll = false
+  else
+    in_scroll = true
+  end
+
+  S.rhs_last_zone = 2
+  S.rhs_in_history_scroll = in_scroll
+  vim.bo[S.rhs_buf].modifiable = not in_scroll
   if target_row ~= row then
     S.suppress_sync = true
     pcall(vim.api.nvim_win_set_cursor, S.rhs_win, { target_row, 0 })
@@ -1357,26 +1195,11 @@ local function on_rhs_cursor_moved()
 end
 
 local function focus_rhs()
-  local had_rhs = is_our_win(S.rhs_win, S.rhs_buf)
+  S.convo_expanded = false
+  S.rhs_last_zone = 1
+  S.rhs_in_history_scroll = false
   ensure_rhs_open(true)
-  if not had_rhs or not S.rhs_zones or (S.rhs_zones.mode == "history") ~= (S.rhs_mode == "history") then
-    render_rhs()
-  end
-  if is_our_win(S.rhs_win, S.rhs_buf) and S.rhs_zones then
-    if S.rhs_zones.mode == "history" then
-      S.rhs_last_zone = 2
-      vim.bo[S.rhs_buf].modifiable = true
-      S.suppress_sync = true
-      pcall(vim.api.nvim_win_set_cursor, S.rhs_win, { S.rhs_zones.input_start_line, 0 })
-      S.suppress_sync = false
-    else
-      S.rhs_last_zone = 1
-      vim.bo[S.rhs_buf].modifiable = false
-      S.suppress_sync = true
-      pcall(vim.api.nvim_win_set_cursor, S.rhs_win, { S.rhs_zones.primary_line, 0 })
-      S.suppress_sync = false
-    end
-  end
+  render_rhs()
 end
 
 local function focus_lhs()
@@ -1387,18 +1210,9 @@ local function focus_lhs()
   end
 end
 
-local function open_history_rhs()
-  if not S.selected_id then
-    return
-  end
-  S.rhs_mode = "history"
-  render_rhs()
-  focus_rhs()
-end
-
 local function setup_lhs_keymaps(buf)
   local opts = { buffer = buf, silent = true, nowait = true }
-  local function cur_entry()
+  local function cur_issue()
     if is_our_win(S.lhs_win, S.lhs_buf) then
       local row = vim.api.nvim_win_get_cursor(S.lhs_win)[1]
       if S.line_map[row] then
@@ -1411,23 +1225,10 @@ local function setup_lhs_keymaps(buf)
   vim.keymap.set("n", "<Right>", function() M.switch_tab(1) end, opts)
   vim.keymap.set("n", "<Left>",  function() M.switch_tab(-1) end, opts)
   vim.keymap.set("n", "<Space>", function()
-    local e = cur_entry()
-    if not e or not e.issue then
-      return
-    end
-    if e.kind == "issue" then
-      S.selected_id = e.issue.id
-      S.lhs_cursor_kind = "issue"
-      if S.expanded_id == e.issue.id then
-        S.expanded_id = nil
-      else
-        S.expanded_id = e.issue.id
-      end
-      render_lhs()
-    elseif e.kind == "toggle_primary" then
+    local iss = cur_issue()
+    if iss then
+      S.selected_id = iss.id
       M.toggle_box("primary")
-    elseif e.kind == "open_history" then
-      open_history_rhs()
     end
   end, opts)
   vim.keymap.set("n", "<Tab>",   focus_rhs, opts)
@@ -1439,14 +1240,7 @@ local function setup_lhs_keymaps(buf)
     vim.schedule(on_lhs_cursor_moved)
   end, opts)
   vim.keymap.set("n", "<CR>", function()
-    local e = cur_entry()
-    if e and e.kind == "toggle_primary" then
-      M.toggle_box("primary")
-    elseif e and e.kind == "open_history" then
-      open_history_rhs()
-    elseif S.selected_id then
-      S.rhs_mode = "card"
-      render_rhs()
+    if S.selected_id then
       focus_rhs()
     end
   end, opts)
@@ -1505,14 +1299,9 @@ local function install_rhs_insert_maps(buf)
     return
   end
   local function on_insert_enter_cr()
-    if S.rhs_mode == "history" then
+    if S.convo_expanded then
       vim.schedule(function()
         M.send_chat()
-      end)
-      return vim.api.nvim_replace_termcodes("<Esc>", true, false, true)
-    elseif S.rhs_mode == "card" and S.rhs_last_zone == 2 then
-      vim.schedule(function()
-        M.send_card_comment()
       end)
       return vim.api.nvim_replace_termcodes("<Esc>", true, false, true)
     end
@@ -1525,15 +1314,22 @@ local function install_rhs_insert_maps(buf)
 end
 
 local function jump_to_rhs_editable()
-  local z = S.rhs_zones
-  if not z or not is_our_win(S.rhs_win, S.rhs_buf) then
+  if not is_our_win(S.rhs_win, S.rhs_buf) or not S.rhs_zones then
     return false
   end
-  local row = (z.mode == "history") and z.input_start_line or z.comment_start_line
+  if not S.convo_expanded then
+    S.convo_expanded = true
+    S.rhs_last_zone = 2
+    S.rhs_in_history_scroll = false
+    render_rhs({ cursor_at = "input_start" })
+    return true
+  end
+  local row = S.rhs_zones.input_start_line
   if not row then
     return false
   end
   S.rhs_last_zone = 2
+  S.rhs_in_history_scroll = false
   vim.bo[S.rhs_buf].modifiable = true
   S.suppress_sync = true
   pcall(vim.api.nvim_win_set_cursor, S.rhs_win, { row, 0 })
@@ -1545,19 +1341,15 @@ local function setup_rhs_keymaps(buf)
   local opts = { buffer = buf, silent = true, nowait = true }
   disable_insert_plugins(buf)
   vim.keymap.set("n", "<Space>", function()
-    if S.rhs_mode == "card" then
-      if S.rhs_last_zone == 1 then
-        M.toggle_box("primary")
-      elseif S.rhs_last_zone == 3 then
-        M.toggle_box("drop")
-      end
+    if S.rhs_last_zone == 1 then
+      M.toggle_box("primary")
+    elseif S.rhs_last_zone == 3 then
+      M.toggle_box("drop")
     end
   end, opts)
   local function on_normal_cr()
-    if S.rhs_mode == "history" then
+    if S.convo_expanded then
       M.send_chat()
-    elseif S.rhs_mode == "card" and S.rhs_last_zone == 2 then
-      M.send_card_comment()
     end
   end
   vim.keymap.set("n", "<CR>", on_normal_cr, opts)
@@ -1565,7 +1357,7 @@ local function setup_rhs_keymaps(buf)
   install_rhs_insert_maps(buf)
   for _, key in ipairs({ "i", "a", "A", "I", "o", "O" }) do
     vim.keymap.set("n", key, function()
-      if vim.bo[S.rhs_buf].modifiable then
+      if S.convo_expanded and vim.bo[S.rhs_buf].modifiable then
         vim.api.nvim_feedkeys(key, "ni", false)
         return
       end
@@ -1575,7 +1367,7 @@ local function setup_rhs_keymaps(buf)
     end, opts)
   end
   vim.keymap.set("n", "c", function()
-    if S.rhs_mode == "card" and S.rhs_last_zone ~= 2 then
+    if not S.convo_expanded then
       vim.schedule(function()
         M.submit()
       end)
@@ -1583,32 +1375,12 @@ local function setup_rhs_keymaps(buf)
     end
     return "c"
   end, { buffer = buf, silent = true, expr = true })
-  vim.keymap.set("n", "<Tab>", function()
-    local z = S.rhs_zones
-    if S.rhs_mode == "history" and z and is_our_win(S.rhs_win, S.rhs_buf) then
-      local row = vim.api.nvim_win_get_cursor(S.rhs_win)[1]
-      S.suppress_sync = true
-      if row >= z.input_start_line and row <= z.input_end_line then
-        S.rhs_last_zone = 1
-        vim.bo[S.rhs_buf].modifiable = false
-        pcall(vim.api.nvim_win_set_cursor, S.rhs_win, { z.history_end_line, 0 })
-      else
-        S.rhs_last_zone = 2
-        vim.bo[S.rhs_buf].modifiable = true
-        pcall(vim.api.nvim_win_set_cursor, S.rhs_win, { z.input_start_line, 0 })
-      end
-      S.suppress_sync = false
-    else
-      focus_lhs()
-    end
-  end, opts)
-  vim.keymap.set("n", "<Esc>", function()
-    focus_lhs()
-  end, { buffer = buf, silent = true })
-  vim.keymap.set("n", "R",     function() M.refresh() end, opts)
-  vim.keymap.set("n", "q",     function() M.close() end, opts)
-  vim.keymap.set("n", "<C-d>", function() vim.cmd("normal! 6\005") end, opts)
-  vim.keymap.set("n", "<C-u>", function() vim.cmd("normal! 6\025") end, opts)
+  vim.keymap.set("n", "<Tab>",   focus_lhs, opts)
+  vim.keymap.set("n", "<Esc>",   focus_lhs, { buffer = buf, silent = true })
+  vim.keymap.set("n", "R",       function() M.refresh() end, opts)
+  vim.keymap.set("n", "q",       function() M.close() end, opts)
+  vim.keymap.set("n", "<C-d>",   function() vim.cmd("normal! 6\005") end, opts)
+  vim.keymap.set("n", "<C-u>",   function() vim.cmd("normal! 6\025") end, opts)
 
   vim.api.nvim_create_autocmd("InsertEnter", {
     buffer = buf,
@@ -1675,10 +1447,9 @@ end
 function M.switch_tab(tab_or_delta)
   S.tab_idx = normalize_tab(tab_or_delta)
   S.selected_id = nil
-  S.expanded_id = nil
-  S.lhs_cursor_kind = "issue"
-  S.rhs_mode = "card"
+  S.convo_expanded = false
   S.rhs_last_zone = 1
+  S.rhs_in_history_scroll = false
   if is_our_win(S.lhs_win, S.lhs_buf) and not is_our_win(S.rhs_win, S.rhs_buf) then
     ensure_rhs_open(false)
   end
@@ -1704,23 +1475,11 @@ function M.toggle_box(kind)
       d.drop = false
     end
   end
+  S.convo_expanded = false
   S.rhs_last_zone = (kind == "drop") and 3 or 1
+  S.rhs_in_history_scroll = false
   render_lhs()
   render_rhs()
-  return true
-end
-
-function M.set_comment(issue_id, text)
-  local iss = issues_by_id()[tonumber(issue_id)]
-  if not iss then
-    return false
-  end
-  local d = ensure_draft(iss)
-  d.comment = tostring(text or "")
-  render_lhs()
-  if S.selected_id == iss.id then
-    render_rhs()
-  end
   return true
 end
 
@@ -1745,7 +1504,7 @@ function M.refresh()
     ensure_rhs_open(false)
   end
   render_lhs()
-  render_rhs({ keep_cursor = (S.rhs_mode == "history") })
+  render_rhs({ keep_cursor = S.convo_expanded })
   return true
 end
 
@@ -1778,24 +1537,19 @@ function M.submit()
         table.insert(batch.drop, iid)
         touched_ids[iid] = true
       elseif iss.bucket == "issues" and d.primary then
-        table.insert(batch.stage, { id = iid, comment = d.comment or "" })
+        table.insert(batch.stage, { id = iid, comment = "" })
         touched_ids[iid] = true
       elseif iss.bucket == "fixed" and d.primary then
-        table.insert(batch.restage, { id = iid, comment = d.comment or "" })
+        table.insert(batch.restage, { id = iid, comment = "" })
         touched_ids[iid] = true
-      elseif iss.bucket == "staged" then
-        if d.primary then
-          table.insert(batch.approve, iid)
-          touched_ids[iid] = true
-        elseif trim(d.comment) ~= "" and trim(d.comment) ~= trim(d.orig_comment) then
-          table.insert(batch.comment, { id = iid, comment = d.comment or "" })
-          touched_ids[iid] = true
-        end
+      elseif iss.bucket == "staged" and d.primary then
+        table.insert(batch.approve, iid)
+        touched_ids[iid] = true
       end
     end
   end
 
-  if #batch.drop == 0 and #batch.approve == 0 and #batch.stage == 0 and #batch.restage == 0 and #batch.comment == 0 then
+  if #batch.drop == 0 and #batch.approve == 0 and #batch.stage == 0 and #batch.restage == 0 then
     notify_info("nothing queued to submit")
     return false
   end
@@ -1826,7 +1580,6 @@ function M.submit()
       if #(res.approved or {}) > 0 then table.insert(parts, string.format("approved=%d", #res.approved)) end
       if #(res.staged or {}) > 0 then table.insert(parts, string.format("staged=%d", #res.staged)) end
       if #(res.restaged or {}) > 0 then table.insert(parts, string.format("restaged=%d", #res.restaged)) end
-      if #(res.commented or {}) > 0 then table.insert(parts, string.format("commented=%d", #res.commented)) end
       if #parts > 0 then
         notify_info("applied: " .. table.concat(parts, ", "))
       end
@@ -1861,8 +1614,9 @@ function M.send_chat()
   local clean_msg = trim(raw)
   if clean_msg == "" then
     notify_err("Message must not be empty.")
-    if is_our_win(S.rhs_win, S.rhs_buf) and S.rhs_zones and S.rhs_zones.mode == "history" then
+    if is_our_win(S.rhs_win, S.rhs_buf) and S.rhs_zones and S.rhs_zones.expanded then
       S.rhs_last_zone = 2
+      S.rhs_in_history_scroll = false
       vim.bo[S.rhs_buf].modifiable = true
       S.suppress_sync = true
       pcall(vim.api.nvim_win_set_cursor, S.rhs_win, { S.rhs_zones.input_start_line, 0 })
@@ -1873,6 +1627,9 @@ function M.send_chat()
 
   local repo = S.repo
   local iid = iss.id
+  S.convo_expanded = true
+  S.rhs_last_zone = 2
+  S.rhs_in_history_scroll = false
   S.chat_in_flight = true
   S.chat_drafts[iid] = ""
   iss.history = iss.history or {}
@@ -1915,98 +1672,6 @@ function M.send_chat()
   return true
 end
 
-function M.send_card_comment()
-  sync_comment_from_rhs()
-  if not S.repo or not S.data or not S.selected_id then
-    return false
-  end
-  if S.rhs_mode ~= "card" or S.rhs_last_zone ~= 2 then
-    return false
-  end
-  if S.chat_in_flight then
-    notify_info("comment send already in progress...")
-    return false
-  end
-  local iss = issues_by_id()[S.selected_id]
-  if not iss then
-    return false
-  end
-  local d = ensure_draft(iss)
-  local prev_comment = tostring(d.comment or "")
-  local clean_msg = trim(prev_comment)
-  if clean_msg == "" then
-    notify_err("Comment must not be empty.")
-    if is_our_win(S.rhs_win, S.rhs_buf) and S.rhs_zones then
-      S.rhs_last_zone = 2
-      vim.bo[S.rhs_buf].modifiable = true
-      S.suppress_sync = true
-      pcall(vim.api.nvim_win_set_cursor, S.rhs_win, { S.rhs_zones.comment_start_line, 0 })
-      S.suppress_sync = false
-    end
-    return false
-  end
-
-  local repo = S.repo
-  local iid = iss.id
-  S.chat_in_flight = true
-  d.comment = ""
-  render_lhs()
-  render_rhs()
-
-  notify_info(string.format("sending comment on Issue #%d to %s/%s...", iid, tostring(iss.agent), tostring(iss.convo_id):sub(1, 8)))
-  if iss.bucket == "staged" then
-    local single_payload = {
-      drop = {},
-      approve = {},
-      stage = {},
-      restage = {},
-      comment = { { id = iid, comment = clean_msg } },
-    }
-    cli.run_async({ "apply", "--repo", repo, "--payload", vim.json.encode(single_payload) }, function(ok, res)
-      S.chat_in_flight = false
-      local ab_err = nil
-      if type(res) == "table" and #(res.aborted or {}) > 0 then
-        ab_err = tostring(res.aborted[1].error or "aborted")
-      elseif type(res) == "table" and #(res.dispatched or {}) > 0 and not res.dispatched[1].ok then
-        ab_err = tostring(res.dispatched[1].error or "dispatch failed")
-      end
-      if ok and type(res) == "table" and res.ok and not ab_err then
-        d.orig_comment = clean_msg
-        notify_info(string.format("sent comment on Issue #%d", iid))
-      else
-        d.comment = prev_comment
-        local err = ab_err or (type(res) == "table" and res.error) or res or "comment dispatch failed"
-        notify_err(string.format("Issue #%d comment failed: %s", iid, tostring(err)))
-      end
-      if is_valid_buf(S.lhs_buf) then
-        M.refresh()
-      end
-    end)
-  else
-    cli.run_async({
-      "chat",
-      "--repo", repo,
-      "--id", tostring(iid),
-      "--message=" .. clean_msg,
-    }, function(ok, res)
-      S.chat_in_flight = false
-      if ok and type(res) == "table" and res.ok then
-        notify_info(string.format("sent comment on Issue #%d (%s)", iid, tostring(res.mode or "dispatched")))
-      else
-        if type(res) ~= "table" or res.rolled_back ~= false then
-          d.comment = prev_comment
-        end
-        local err = (type(res) == "table" and res.error) or res or "comment dispatch failed"
-        notify_err(string.format("Issue #%d comment failed: %s", iid, tostring(err)))
-      end
-      if is_valid_buf(S.lhs_buf) then
-        M.refresh()
-      end
-    end)
-  end
-  return true
-end
-
 function M._on_fs_change()
   if not is_valid_buf(S.lhs_buf) or S.chat_in_flight then
     return
@@ -2044,9 +1709,8 @@ function M.close()
     S.fs_timer = nil
   end
   S.chat_in_flight = false
-  S.expanded_id = nil
-  S.lhs_cursor_kind = "issue"
-  S.rhs_mode = "card"
+  S.convo_expanded = false
+  S.rhs_in_history_scroll = false
   local rhs_ok = is_our_win(S.rhs_win, S.rhs_buf)
   local lhs_ok = is_our_win(S.lhs_win, S.lhs_buf)
 
@@ -2099,7 +1763,9 @@ function M.open(initial_tab)
   S.repo = repo
   S.data = data
   S.tab_idx = normalize_tab(initial_tab or "pending")
+  S.convo_expanded = false
   S.rhs_last_zone = 1
+  S.rhs_in_history_scroll = false
 
   if not S.augroup then
     S.augroup = vim.api.nvim_create_augroup("MunchkinBoardHLGroup", { clear = true })

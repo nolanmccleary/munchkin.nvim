@@ -75,10 +75,10 @@ and local AI coding agents (starting with Antigravity `agy`).
                                                              *:MunchkinIssues*
 :MunchkinIssues [tab]   Open the two-pane interactive issue UI (LHS columns
                         `pending`/`staged`/`fixed` via `<Left>`/`<Right>`,
-                        `<Space>` dropdown with `[ ] Stage`/`Approve`/`Re-stage`
-                        + `Convo history`, RHS rendered card & interactive chat
-                        history pane, `c` batched submit; `<CR>` enters card or
-                        selected dropdown item).
+                        `<Space>` queue shorthand for `[ ] Stage`/`Approve`/
+                        `Re-stage`, `<CR>` opens RHS card with an inline
+                        expandable `Conversation` section to scroll history &
+                        send messages via `<CR>`, `c` batched submit).
 
                                                               *:MunchkinBoard*
 :MunchkinBoard          Alias for `:MunchkinIssues`.

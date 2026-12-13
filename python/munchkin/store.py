@@ -81,6 +81,7 @@ def _default_state() -> dict[str, Any]:
     return {
         "version": 1,
         "paused": False,
+        "paused_sessions": [],
         "next_issue_id": 0,
         "sessions": {},
         "last_processed_comments_hash": {},
@@ -249,16 +250,128 @@ def init_env(repo_root: Path, munchkin_root: Path, python_exe: str | None = None
     }
 
 
-def pause_env(repo_root: Path) -> dict[str, Any]:
-    with _locked_state(repo_root) as st:
-        st["paused"] = True
-    return {"ok": True, "paused": True}
+def is_paused(st: dict[str, Any], agent: str | None = None, convo_id: str | None = None) -> bool:
+    """Return True if repo-wide pause is active or `(agent, convo_id)` is individually paused."""
+    if bool(st.get("paused", False)):
+        return True
+    if agent and convo_id:
+        return session_key(agent, convo_id) in (st.get("paused_sessions") or [])
+    return False
 
 
-def resume_env(repo_root: Path) -> dict[str, Any]:
+def _known_convos(repo_root: Path, st: dict[str, Any], agent: str | None = None) -> list[tuple[str, str]]:
+    found: set[tuple[str, str]] = set()
+    for sess in st.get("sessions", {}).values():
+        a = str(sess.get("agent", "") or "")
+        c = str(sess.get("convo_id", "") or "")
+        if a and c and (agent is None or a == agent):
+            found.add((a, c))
+    root = munchkin_dir(repo_root)
+    if root.is_dir():
+        for agent_dir in root.iterdir():
+            if not agent_dir.is_dir() or agent_dir.name in {"consults", ".logs"} or agent_dir.name.startswith("."):
+                continue
+            if agent is not None and agent_dir.name != agent:
+                continue
+            for convo_dir in agent_dir.iterdir():
+                if convo_dir.is_dir() and not convo_dir.name.startswith("."):
+                    found.add((agent_dir.name, convo_dir.name))
+    return sorted(found)
+
+
+def resolve_convo_id(
+    repo_root: Path,
+    agent: str,
+    prefix: str,
+    *,
+    allow_new: bool = False,
+    state: dict[str, Any] | None = None,
+) -> str:
+    """Resolve an exact conversation ID or unambiguous prefix for `agent`."""
+    if not prefix:
+        raise MunchkinError("Conversation ID/prefix must not be empty.")
+    st = state if state is not None else (read_state(repo_root) if is_initialized(repo_root) else {})
+    candidates = [cid for _, cid in _known_convos(repo_root, st, agent=agent)]
+    if prefix in candidates:
+        return prefix
+    matches = [c for c in candidates if c.startswith(prefix)]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise MunchkinError(f"Ambiguous conversation prefix '{prefix}' for {agent}: matches {', '.join(matches[:5])}")
+    if allow_new:
+        return prefix
+    raise MunchkinError(f"No conversation matching '{prefix}' found for {agent}.")
+
+
+def resolve_session_target(
+    repo_root: Path,
+    target: str,
+    *,
+    state: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """Resolve `<agent>/<prefix>`, `<agent>:<prefix>`, or `<prefix>` to a single known `(agent, convo_id)`."""
+    if "/" in target:
+        spec_agent, prefix = target.split("/", 1)
+    elif ":" in target:
+        spec_agent, prefix = target.split(":", 1)
+    else:
+        spec_agent, prefix = None, target
+    if not prefix:
+        raise MunchkinError(f"No conversation matching '{target}' found.")
+    st = state if state is not None else (read_state(repo_root) if is_initialized(repo_root) else {})
+    candidates = _known_convos(repo_root, st, agent=spec_agent)
+    exact = [item for item in candidates if item[1] == prefix]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        labels = [f"{a}/{c}" for a, c in exact[:5]]
+        raise MunchkinError(f"Ambiguous conversation '{target}': matches {', '.join(labels)}")
+    matches = [item for item in candidates if item[1].startswith(prefix)]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        labels = [f"{a}/{c}" for a, c in matches[:5]]
+        raise MunchkinError(f"Ambiguous conversation prefix '{target}': matches {', '.join(labels)}")
+    raise MunchkinError(f"No conversation matching '{target}' found.")
+
+
+def pause_env(repo_root: Path, target: str | None = None) -> dict[str, Any]:
+    """Pause Munchkin hook enforcement repo-wide or for one conversation."""
     with _locked_state(repo_root) as st:
-        st["paused"] = False
-    return {"ok": True, "paused": False}
+        if target is None:
+            st["paused"] = True
+            return {"ok": True, "paused": True, "paused_sessions": list(st.get("paused_sessions", []))}
+        agent, cid = resolve_session_target(repo_root, target, state=st)
+        sk = session_key(agent, cid)
+        paused_list = set(st.get("paused_sessions") or [])
+        paused_list.add(sk)
+        st["paused_sessions"] = sorted(paused_list)
+        return {
+            "ok": True,
+            "paused": bool(st.get("paused", False)),
+            "paused_session": sk,
+            "paused_sessions": list(st["paused_sessions"]),
+        }
+
+
+def resume_env(repo_root: Path, target: str | None = None) -> dict[str, Any]:
+    """Resume Munchkin hook enforcement repo-wide or for one conversation."""
+    with _locked_state(repo_root) as st:
+        if target is None:
+            st["paused"] = False
+            st["paused_sessions"] = []
+            return {"ok": True, "paused": False, "paused_sessions": []}
+        agent, cid = resolve_session_target(repo_root, target, state=st)
+        sk = session_key(agent, cid)
+        paused_list = [s for s in (st.get("paused_sessions") or []) if s != sk]
+        st["paused_sessions"] = sorted(paused_list)
+        return {
+            "ok": True,
+            "paused": bool(st.get("paused", False)),
+            "resumed_session": sk,
+            "paused_sessions": list(st["paused_sessions"]),
+        }
 
 
 def clear_env(repo_root: Path) -> dict[str, Any]:
@@ -424,7 +537,7 @@ def _resolve_target_owner(rec: IssueRecord) -> tuple[str, str, bool]:
 
 
 def _build_stage_prompt(items: list[tuple[IssueRecord, bool]]) -> str:
-    lines = ["Munchkin :stage — work the following staged issue(s):"]
+    lines = ["Munchkin :MunchkinStage — work the following staged issue(s):"]
     for rec, reassigned in items:
         if reassigned:
             history = rec.data.get("ownership_history") or []
@@ -446,7 +559,7 @@ def _build_stage_prompt(items: list[tuple[IssueRecord, bool]]) -> str:
 
 
 def _build_process_prompt(records: list[IssueRecord]) -> str:
-    lines = ["Munchkin :process — address updated staging_comments on:"]
+    lines = ["Munchkin :MunchkinProcess — address updated staging_comments on:"]
     for rec in records:
         comments = str(rec.data.get("staging_comments", "")).strip()
         lines.append(
@@ -700,6 +813,9 @@ def transfer_issue(
     """Reassign an issue to a new (agent, convo_id), preserving bucket and history."""
     with _locked_state(repo_root) as st:
         _reconcile_state_dict(repo_root, st)
+        target_convo_id = resolve_convo_id(
+            repo_root, target_agent, target_convo_id, allow_new=True, state=st
+        )
         rec = get_issue(repo_root, issue_id)
         if rec.agent == target_agent and rec.convo_id == target_convo_id:
             return {"ok": True, "transferred": rec.summary_dict(), "unchanged": True}
@@ -804,6 +920,33 @@ def mark_fixed(repo_root: Path, issue_id: int) -> IssueRecord:
             path=dest_path,
             data=data,
         )
+
+
+def find_file_collisions(
+    repo_root: Path,
+    agent: str,
+    convo_id: str,
+    rel_path: str,
+) -> list[dict[str, Any]]:
+    """Return other conversations' staged issues that already touched `rel_path`."""
+    if not is_initialized(repo_root) or not rel_path:
+        return []
+    target_norm = os.path.normpath(rel_path)
+    collisions: list[dict[str, Any]] = []
+    for rec in scan_issues(repo_root, bucket="staged"):
+        if rec.agent == agent and rec.convo_id == convo_id:
+            continue
+        touched = {os.path.normpath(str(p)) for p in (rec.data.get("files_touched") or []) if p}
+        if target_norm in touched:
+            collisions.append(
+                {
+                    "id": rec.id,
+                    "agent": rec.agent,
+                    "convo_id": rec.convo_id,
+                    "title": rec.data.get("title", ""),
+                }
+            )
+    return collisions
 
 
 def record_touched_file(repo_root: Path, agent: str, convo_id: str, rel_path: str) -> None:
@@ -973,6 +1116,7 @@ def status_summary(repo_root: Path) -> dict[str, Any]:
         "ok": True,
         "initialized": True,
         "paused": bool(st.get("paused", False)),
+        "paused_sessions": list(st.get("paused_sessions", [])),
         "next_issue_id": int(st.get("next_issue_id", 0)),
         "counts": counts,
         "sessions": list(st.get("sessions", {}).values()),

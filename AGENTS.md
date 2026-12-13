@@ -7,7 +7,7 @@
 
 ## Test Layout
 - `tests/test_yaml_io.py` — Pure-stdlib YAML parser/serializer and atomic file writes
-- `tests/test_store_lifecycle.py` — `.munchkin/` state, lifecycle commands, reconciliation, and surgical `:clear`
+- `tests/test_store_lifecycle.py` — `.munchkin/` state, lifecycle commands, reconciliation, and surgical `:MunchkinClear`
 - `tests/test_hooks_and_transport.py` — Terminal detection, 3-branch matrix, and all 5 `agy` lifecycle hooks
 - `tests/test_mcp_server.py` — Real subprocess stdio MCP JSON-RPC 2.0 round-trip tests
 - `tests/test_fuzz.py` — Seed-reproducible Python fuzzer (`MUNCHKIN_FUZZ_SEED`, `MUNCHKIN_FUZZ_SCALE`)

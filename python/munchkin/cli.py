@@ -67,9 +67,11 @@ def main(argv: list[str] | None = None) -> int:
 
     p_pause = sub.add_parser("pause")
     p_pause.add_argument("--repo", default=".")
+    p_pause.add_argument("target", nargs="?", default=None)
 
     p_resume = sub.add_parser("resume")
     p_resume.add_argument("--repo", default=".")
+    p_resume.add_argument("target", nargs="?", default=None)
 
     p_clear = sub.add_parser("clear")
     p_clear.add_argument("--repo", default=".")
@@ -141,9 +143,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "init":
             return _emit(store.init_env(repo_root, _munchkin_root()))
         if args.cmd == "pause":
-            return _emit(store.pause_env(repo_root))
+            return _emit(store.pause_env(repo_root, args.target))
         if args.cmd == "resume":
-            return _emit(store.resume_env(repo_root))
+            return _emit(store.resume_env(repo_root, args.target))
         if args.cmd == "clear":
             return _emit(store.clear_env(repo_root))
         if args.cmd == "status":
@@ -178,7 +180,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "reopen":
             ids, all_flag = _parse_targets(args.targets)
             if all_flag:
-                raise store.MunchkinError(":reopen requires explicit issue ID(s), not -all.")
+                raise store.MunchkinError(":MunchkinReopen requires explicit issue ID(s), not -all.")
             return _emit(store.reopen_issues(repo_root, ids))
         if args.cmd == "transfer":
             return _emit(store.transfer_issue(repo_root, args.issue_id, args.agent, args.convo_id))

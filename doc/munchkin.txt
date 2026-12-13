@@ -41,15 +41,19 @@ and local AI coding agents (starting with Antigravity `agy`).
 :MunchkinReopen {id}... Set `fixed: false` and move `fixed/` -> `staged/`.
 
                                                            *:MunchkinTransfer*
-:MunchkinTransfer {id} {agent} {convo_id}
-                        Reassign issue ownership preserving bucket and
-                        appending to `ownership_history`.
+:MunchkinTransfer {id} {agent} {convo_prefix}
+                        Reassign issue ownership (resolving unique conversation
+                        ID prefixes) preserving bucket and appending to
+                        `ownership_history`.
 
                                                               *:MunchkinPause*
-:MunchkinPause          Pause Munchkin hook enforcement.
+:MunchkinPause [target] Pause Munchkin hook enforcement repo-wide or for one
+                        conversation (`<prefix>` or `<agent>/<prefix>`).
 
                                                              *:MunchkinResume*
-:MunchkinResume         Resume Munchkin hook enforcement.
+:MunchkinResume [target]
+                        Resume Munchkin hook enforcement repo-wide or for one
+                        conversation.
 
                                                               *:MunchkinClear*
 :MunchkinClear[!]       Destroy `.munchkin/` and plugin artifacts cleanly.
@@ -61,14 +65,25 @@ and local AI coding agents (starting with Antigravity `agy`).
 :MunchkinIssues [bucket]
                         Populate the quickfix list with `.munchkin/` YAMLs.
 
+                                                              *:MunchkinBoard*
+:MunchkinBoard          Open the interactive Munchkin dashboard buffer.
+
+                                                               *:MunchkinDiff*
+:MunchkinDiff [{id}]    Open a working-tree diff scoped to the issue's
+                        `files_touched`.
+
 ==============================================================================
 3. CONFIGURATION                                             *munchkin-config*
 
 Pass options to `require("munchkin").setup(opts)`:
 
-  `python_cmd` (string, default `"python3"`): Python >= 3.10 executable.
-  `auto_init`  (boolean, default `false`): Auto-initialize on startup.
-  `watch`      (boolean, default `true`): Watch `.munchkin/` for live reloads.
+  `python_cmd`                (string, default `"python3"`): Python >= 3.10.
+  `auto_init`                 (boolean, default `false`): Auto-init on startup.
+  `watch`                     (boolean, default `true`): Watch `.munchkin/`.
+  `headless_skip_permissions` (boolean, default `false`): Allow commands in
+                              headless `agy` runs while hooks stay active.
+
+Statusline helper: `require("munchkin").statusline()`.
 
 ==============================================================================
 4. MCP TOOLS & HOOKS                                            *munchkin-mcp*

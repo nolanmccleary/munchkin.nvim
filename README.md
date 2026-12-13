@@ -6,16 +6,20 @@ See [PROTOCOL.md](PROTOCOL.md) for the complete specification and [AGENTS.md](AG
 
 ## Commands
 
-- `:MunchkinInit` (`minit`) — Initialize `.munchkin/`, `.agents/plugins/munchkin/`, and `.git/info/exclude`.
-- `:MunchkinStage [-all | <id...>]` (`stage`) — Pre-flight check target convos, move `issues/` → `staged/`, and kick agents.
-- `:MunchkinProcess [-all | <id...>]` (`process`) — Kick `staged/` issues whose `staging_comments` changed since last run (flags `fixed: true` without moving).
-- `:MunchkinApprove [-all | <id...>]` (`approve`) — Mark `fixed: true` and move `staged/` → `fixed/`.
-- `:MunchkinReopen <id...>` (`reopen`) — Mark `fixed: false` and move `fixed/` → `staged/`.
-- `:MunchkinTransfer <id> <agent> <convo_id>` (`transfer`) — Reassign issue ownership and append `ownership_history`.
-- `:MunchkinPause` / `:MunchkinResume` (`pause` / `resume`) — Pause/resume hook enforcement.
-- `:MunchkinClear[!]` (`clear`) — Destroy Munchkin state and plugin bundle cleanly (without deleting user `AGENTS.md` or user hooks).
-- `:MunchkinStatus` (`mstatus`) — Show environment state, live sessions, and issue counts.
-- `:MunchkinIssues` (`missues`) — Populate quickfix list with `.munchkin/` issue YAMLs.
+- `:MunchkinInit` — Initialize `.munchkin/`, `.agents/plugins/munchkin/`, and `.git/info/exclude`.
+- `:MunchkinStage [-all | <id...>]` — Pre-flight check target convos, move `issues/` → `staged/`, and kick agents.
+- `:MunchkinProcess [-all | <id...>]` — Kick `staged/` issues whose `staging_comments` changed since last run (flags `fixed: true` without moving).
+- `:MunchkinApprove [-all | <id...>]` — Mark `fixed: true` and move `staged/` → `fixed/`.
+- `:MunchkinReopen <id...>` — Mark `fixed: false` and move `fixed/` → `staged/`.
+- `:MunchkinTransfer <id> <agent> <convo_prefix>` — Reassign issue ownership (supports unique conversation ID prefixes) and append `ownership_history`.
+- `:MunchkinPause [convo_prefix]` / `:MunchkinResume [convo_prefix]` — Pause/resume hook enforcement repo-wide or for one conversation.
+- `:MunchkinClear[!]` — Destroy Munchkin state and plugin bundle cleanly (without deleting user `AGENTS.md` or user hooks).
+- `:MunchkinStatus` — Show environment state, live sessions, and issue counts.
+- `:MunchkinIssues` — Populate quickfix list with `.munchkin/` issue YAMLs.
+- `:MunchkinBoard` — Open the interactive Munchkin dashboard buffer (`<CR>`, `s`, `p`, `a`, `r`, `d`, `t`, `P`, `R`, `q`).
+- `:MunchkinDiff [id]` — Open a working-tree `git diff` scratch buffer scoped to an issue's `files_touched`.
+
+Use `require("munchkin").statusline()` in your statusline/winbar for a zero-subprocess live indicator.
 
 Run `:checkhealth munchkin` to verify Python, `agy`, and terminal adapter availability.
 
@@ -26,6 +30,7 @@ require("munchkin").setup({
   python_cmd = "python3",
   auto_init = false,
   watch = true,
+  headless_skip_permissions = false, -- Pass --dangerously-skip-permissions on headless agy runs (hooks still enforce locks)
 })
 ```
 

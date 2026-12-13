@@ -40,10 +40,10 @@ This repository uses **Munchkin** to coordinate issue tracking, staged fixes, an
 2. **Propose before editing project code:**
    - During normal conversation, project file edits are blocked while your `<agent>/<convo_id>/staged/` bucket is empty.
    - After diagnosing an issue with the user, create an issue YAML with `munchkin_create_issue` (`title`, `issue_summary`, `proposed_fix`, and optional `assignee`). Keep summaries concise so they double as your chat summary without wasting tokens.
-3. **Working staged issues (`:stage` / `:process`):**
+3. **Working staged issues (`:MunchkinStage` / `:MunchkinProcess`):**
    - When kicked with issue IDs, implement the fix in project files and update each issue's `staging` summary and `files_touched` via `munchkin_update_staging` before ending your turn.
    - If the user provides review feedback directly in the terminal instead of editing `staging_comments`, sync it via `munchkin_sync_comments`.
-   - Never move an issue to `fixed/` without explicit user approval (`munchkin_mark_fixed` requires user confirmation, or the user runs `:approve`).
+   - Never move an issue to `fixed/` without explicit user approval (`munchkin_mark_fixed` requires user confirmation, or the user runs `:MunchkinApprove`).
 4. **Cross-agent lookup & consultation:**
    - Use `munchkin_search_issues` and `munchkin_get_issue` to inspect issues owned by other agents/conversations.
    - If you need clarification from another agent's conversation, call `munchkin_ask_agent` (asynchronous via `.munchkin/consults/<id>.convo.txt`). When asked a consult question, answer via `munchkin_reply_consult`.

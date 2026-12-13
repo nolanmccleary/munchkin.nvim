@@ -409,7 +409,7 @@ def preflight_target(
             "ok": False,
             "error": (
                 f"{agent}/{convo_id} is running in an uncontrollable terminal ({term_name}); "
-                "close that terminal to allow headless dispatch or :transfer ownership."
+                "close that terminal to allow headless dispatch or :MunchkinTransfer ownership."
             ),
         }
 
@@ -455,7 +455,6 @@ def dispatch_target(
                         "mcp(munchkin_munchkin/munchkin_update_staging)",
                         "mcp(munchkin_munchkin/munchkin_sync_comments)",
                         "mcp(munchkin_munchkin/munchkin_reply_consult)",
-                        "command(*)",
                     ]
                 }
             }
@@ -473,6 +472,8 @@ def dispatch_target(
             "--output-format",
             "text",
         ]
+        if os.environ.get("MUNCHKIN_HEADLESS_SKIP_PERMISSIONS") == "1":
+            cmd.append("--dangerously-skip-permissions")
         child_env = dict(os.environ)
         for var in (
             "TMUX",

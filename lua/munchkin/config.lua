@@ -4,6 +4,7 @@ M.defaults = {
   python_cmd = "python3",
   auto_init = false,
   watch = true,
+  headless_skip_permissions = false,
 }
 
 M.options = vim.deepcopy(M.defaults)

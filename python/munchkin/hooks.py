@@ -434,7 +434,7 @@ def handle_hook(event_name: str, payload: dict[str, Any]) -> dict[str, Any]:
 
     if event_name == "PreToolUse":
         st = store.read_state(repo_root)
-        if st.get("paused", False):
+        if store.is_paused(st, "agy", convo_id):
             _refresh_session(repo_root, convo_id, cwd, "running", payload)
             return {"decision": "allow"}
 
@@ -462,8 +462,31 @@ def handle_hook(event_name: str, payload: dict[str, Any]) -> dict[str, Any]:
                 _refresh_session(repo_root, convo_id, cwd, "running", payload)
                 return {
                     "decision": "deny",
-                    "reason": "Munchkin edit lock: staged/ is empty for this conversation. Propose an issue with munchkin_create_issue and wait for :stage.",
+                    "reason": "Munchkin edit lock: staged/ is empty for this conversation. Propose an issue with munchkin_create_issue and wait for :MunchkinStage.",
                 }
+            if target is not None:
+                try:
+                    rel = os.path.relpath(target.resolve(), repo_root.resolve())
+                except OSError:
+                    rel = str(target)
+                if not rel.startswith(".."):
+                    collisions = store.find_file_collisions(repo_root, "agy", convo_id, rel)
+                    if collisions:
+                        parts = []
+                        for col in collisions:
+                            cid_short = str(col.get("convo_id", ""))[:8]
+                            parts.append(f"#{col['id']} ({col['agent']}/{cid_short})")
+                        owners = ", ".join(parts)
+                        if os.environ.get("MUNCHKIN_HEADLESS") == "1":
+                            return {
+                                "decision": "deny",
+                                "reason": f"Munchkin file collision (headless): '{rel}' is already touched by staged issue(s) {owners}.",
+                            }
+                        _refresh_session(repo_root, convo_id, cwd, "awaiting_permission", payload)
+                        return {
+                            "decision": "ask",
+                            "reason": f"Munchkin file collision: '{rel}' is already touched by staged issue(s) {owners}. Confirm edit?",
+                        }
             _refresh_session(repo_root, convo_id, cwd, "running", payload)
             return {"decision": "allow"}
 
@@ -492,7 +515,7 @@ def handle_hook(event_name: str, payload: dict[str, Any]) -> dict[str, Any]:
 
     if event_name == "PostToolUse":
         st = store.read_state(repo_root)
-        if st.get("paused", False) or payload.get("error"):
+        if store.is_paused(st, "agy", convo_id) or payload.get("error"):
             return {}
         tool_call = payload.get("toolCall") or {}
         tool_name = str(tool_call.get("name", "")).lower()
@@ -511,7 +534,7 @@ def handle_hook(event_name: str, payload: dict[str, Any]) -> dict[str, Any]:
     if event_name == "Stop":
         _refresh_session(repo_root, convo_id, cwd, "idle", payload)
         st = store.read_state(repo_root)
-        if st.get("paused", False) or not convo_id:
+        if store.is_paused(st, "agy", convo_id) or not convo_id:
             return {"decision": "allow"}
 
         sk = store.session_key("agy", convo_id)

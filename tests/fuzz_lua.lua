@@ -42,6 +42,7 @@ for i = 1, 50 * SCALE do
   local ok, err = pcall(config.setup, {
     watch = (i % 2 == 0),
     auto_init = false,
+    headless_skip_permissions = (i % 2 == 1),
     python_cmd = (i % 3 == 0) and "python3" or nil,
   })
   if not ok then
@@ -50,7 +51,7 @@ for i = 1, 50 * SCALE do
 end
 
 -- 2. Fuzz buffer path inference and malformed command arguments
-local cmds = { "MunchkinStage", "MunchkinProcess", "MunchkinApprove", "MunchkinReopen", "MunchkinTransfer" }
+local cmds = { "MunchkinStage", "MunchkinProcess", "MunchkinApprove", "MunchkinReopen", "MunchkinTransfer", "MunchkinDiff" }
 for i = 1, 40 * SCALE do
   local cmd = cmds[((i - 1) % #cmds) + 1]
   local arg = BAD_ARGS[((i - 1) % #BAD_ARGS) + 1]

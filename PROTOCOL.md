@@ -9,7 +9,7 @@ Munchkin bridges **Neovim** and local AI coding agents (starting with **Antigrav
 - **Single Source of Truth:** The living `.munchkin/` directory tree and its YAML files **are** the system state. There is **no** derived `issues.json` index file; queries scan `.munchkin/` directly via the local MCP server and shared core.
 - **Strict Mutation Boundary:** Agents **never** edit `.munchkin/` files directly (enforced by `PreToolUse` hooks). Every agent mutation goes through typed local stdio MCP tool calls (`munchkin_*`). Users may edit YAMLs directly on disk (or via future Neovim UI).
 - **Single Point of Entry per State Transition:** Every lifecycle move (`issues/` → `staged/`, `staged/` → `fixed/`, `fixed/` → `staged/`, ownership transfer) has exactly one authoritative command.
-- **Token Efficiency:** Same-conversation kicks send compact issue-ID pointers rather than re-injecting summaries the model already knows; reassigned issues inject `issue_summary` and `proposed_fix`; `:process` skips any `staged/` YAML whose `staging_comments` have not changed since the last run.
+- **Token Efficiency:** Same-conversation kicks send compact issue-ID pointers rather than re-injecting summaries the model already knows; reassigned issues inject `issue_summary` and `proposed_fix`; `:MunchkinProcess` skips any `staged/` YAML whose `staging_comments` have not changed since the last run.
 
 ---
 
@@ -27,11 +27,11 @@ By default, all Munchkin files inside a target repository are **local-only** and
 └── <agent>/                      # Created lazily (agy/, claude/, codex/, ...)
     └── <convo_id>/
         ├── issues/
-        │   └── <id>-<slug>.yaml  # Proposed issues awaiting :stage
+        │   └── <id>-<slug>.yaml  # Proposed issues awaiting :MunchkinStage
         ├── staged/
-        │   └── <id>-<slug>.yaml  # Staged issues (edits unlocked; awaits review/:process/:approve)
+        │   └── <id>-<slug>.yaml  # Staged issues (edits unlocked; awaits review/:MunchkinProcess/:MunchkinApprove)
         └── fixed/
-            └── <id>-<slug>.yaml  # Approved issues (reopenable via :reopen)
+            └── <id>-<slug>.yaml  # Approved issues (reopenable via :MunchkinReopen)
 ```
 
 ### `.agents/plugins/munchkin/` (`agy` Plugin Bundle — v1)
@@ -47,14 +47,14 @@ For `agy`, Munchkin installs a self-contained native plugin under `.agents/plugi
     └── AGENTS.md                 # Contract instructions loaded automatically by agy when plugin is active
 ```
 
-- **Future non-plugin harnesses:** If a future harness requires appending a bounded Munchkin pointer block to root `AGENTS.md` or merging into a shared `hooks.json`, those additions must be delimited cleanly so `:clear` can strip them surgically without deleting or corrupting user-owned files.
+- **Future non-plugin harnesses:** If a future harness requires appending a bounded Munchkin pointer block to root `AGENTS.md` or merging into a shared `hooks.json`, those additions must be delimited cleanly so `:MunchkinClear` can strip them surgically without deleting or corrupting user-owned files.
 
 ---
 
 ## 3. Issue Identity & Human-Facing YAML Schema
 
 ### Issue Identity
-- **`id`:** Global monotonic integer starting at `0` (`0, 1, 2, ...`), unique across all agents and conversations in the repository for the duration of the session (reset only on `:clear`).
+- **`id`:** Global monotonic integer starting at `0` (`0, 1, 2, ...`), unique across all agents and conversations in the repository for the duration of the session (reset only on `:MunchkinClear`).
 - **Ownership:** Current owner `(agent, convo_id)` and bucket (`issues`, `staged`, `fixed`) are encoded directly by the file's directory path: `.munchkin/<agent>/<convo_id>/<bucket>/<id>-<slug>.yaml`.
 - **`model` omitted:** Model names are intentionally omitted from the issue schema.
 
@@ -77,7 +77,7 @@ proposed_fix: |
 
 ### Additional `staged/` YAML Fields
 
-Added/initialized when `:stage` moves the file from `issues/` to `staged/`:
+Added/initialized when `:MunchkinStage` moves the file from `issues/` to `staged/`:
 
 ```yaml
 files_touched: []                 # List of repo-relative file paths modified for this issue
@@ -90,11 +90,12 @@ staging_comments: |
 ### Internal Bookkeeping (`.munchkin/.state.json`)
 
 Kept strictly out of YAML files to prevent user disorientation:
-- `paused` (`bool`): Whether Munchkin enforcement hooks are paused.
+- `paused` (`bool`): Whether Munchkin enforcement hooks are paused repo-wide.
+- `paused_sessions` (`list[str]`): Optional list of `<agent>:<convo_id>` session keys individually paused.
 - `next_issue_id` (`int`): Global monotonic counter (starts at `0`).
 - `sessions`: Live session/terminal registry keyed by `(agent, convo_id)` (PID, terminal adapter, window/pane ID, `cwd`, `run_state`, last-seen timestamp).
-- `last_processed_comments_hash`: Map of `issue_id -> sha256(staging_comments)` for `:process` change detection.
-- `pending_updates`: Map of `issue_id -> bool` (set on `:stage` / `:process` kick, cleared when `munchkin_update_staging` runs).
+- `last_processed_comments_hash`: Map of `issue_id -> sha256(staging_comments)` for `:MunchkinProcess` change detection.
+- `pending_updates`: Map of `issue_id -> bool` (set on `:MunchkinStage` / `:MunchkinProcess` kick, cleared when `munchkin_update_staging` runs).
 - `consults`: Async consultation state (open awaits exempting `Stop`, round/hop counters, queued inbox replies awaiting `PreInvocation`).
 
 ---
@@ -105,15 +106,17 @@ Every state transition has a single authoritative entry point.
 
 | Command | Behavior & Invariants |
 | :--- | :--- |
-| **Init / Start** | Initializes `.munchkin/` (`.state.json` with `paused: false`, `next_issue_id: 0`), installs `.agents/plugins/munchkin/`, and adds `.munchkin/` and `.agents/plugins/munchkin/` to `.git/info/exclude`. |
-| **`:pause`** | Valid only when initialized. Sets `paused: true` in `.state.json`. All Munchkin hooks pass through so agents behave as normal. |
-| **`:resume`** | Valid only when initialized. Sets `paused: false` in `.state.json`, restoring full rule and hook enforcement. |
-| **`:clear`** | Destroys `.munchkin/` and `.agents/plugins/munchkin/`, removes Munchkin entries from `.git/info/exclude`, and surgically strips any Munchkin-injected lines/blocks from `AGENTS.md` or `hooks.json` without deleting user-owned files. |
-| **`:stage [-all \| <id...>]`** | 1. **Pre-flight check first:** verifies target `(agent, convo_id)` is dispatchable. If unreachable (e.g., open in an unsupported terminal), aborts cleanly and leaves the YAML in `issues/`.<br>2. Moves `issues/` → `staged/` (moving into `assignee`'s `<agent>/<convo_id>/staged/` folder if reassigned, appending prior owner to `ownership_history`).<br>3. Initializes `files_touched`, `staging`, and `staging_comments`.<br>4. Marks `pending_updates[id] = true`.<br>5. Sends one batched kick per target `(agent, convo_id)` (compact ID pointer for same convo; includes `issue_summary` + `proposed_fix` for reassigned issues). Serialized across distinct `(agent, convo_id)` pairs in v1. |
-| **`:process [-all \| <id...>]`** | 1. **Never moves issues to `fixed/`:** if any targeted YAML has `fixed: true`, flags/warns the user to use `:approve` instead.<br>2. Hashes `staging_comments` and compares against `last_processed_comments_hash`; skips any YAML with unchanged comments.<br>3. Pre-flight checks target reachability, marks `pending_updates`, updates hashes, and sends a batched kick per `(agent, convo_id)` (serialized across distinct convos in v1). |
-| **`:approve [-all \| <id...>]`** | Single entry point to close issues: sets `fixed: true` and moves `staged/` → `fixed/`. Accepts `-all` or one/more issue IDs (e.g., `:approve 1 2`). |
-| **`:reopen <id...>`** | Reopens completed issues: sets `fixed: false` and moves `fixed/` → `staged/`. |
-| **`:transfer <id> <agent> <convo_id>`** | Explicitly reassigns an issue: moves the YAML to `<agent>/<convo_id>/<current_bucket>/`, appends the previous `{agent, convo_id}` to `ownership_history`, and clears stale `pending_updates` on the previous owner. |
+| **`:MunchkinInit`** | Initializes `.munchkin/` (`.state.json` with `paused: false`, `next_issue_id: 0`), installs `.agents/plugins/munchkin/`, and adds `.munchkin/` and `.agents/plugins/munchkin/` to `.git/info/exclude`. |
+| **`:MunchkinPause [convo]`** | Valid only when initialized. Sets `paused: true` repo-wide (or adds the resolved conversation to `paused_sessions`). Paused hooks pass through so targeted agent(s) behave as normal. |
+| **`:MunchkinResume [convo]`** | Valid only when initialized. Clears repo-wide `paused` and `paused_sessions` (or removes the resolved conversation from `paused_sessions`), restoring hook enforcement. |
+| **`:MunchkinClear[!]`** | Destroys `.munchkin/` and `.agents/plugins/munchkin/`, removes Munchkin entries from `.git/info/exclude`, and surgically strips any Munchkin-injected lines/blocks from `AGENTS.md` or `hooks.json` without deleting user-owned files. |
+| **`:MunchkinStage [-all \| <id...>]`** | 1. **Pre-flight check first:** verifies target `(agent, convo_id)` is dispatchable. If unreachable (e.g., open in an unsupported terminal), aborts cleanly and leaves the YAML in `issues/`.<br>2. Moves `issues/` → `staged/` (moving into `assignee`'s `<agent>/<convo_id>/staged/` folder if reassigned, appending prior owner to `ownership_history`).<br>3. Initializes `files_touched`, `staging`, and `staging_comments`.<br>4. Marks `pending_updates[id] = true`.<br>5. Sends one batched kick per target `(agent, convo_id)` (compact ID pointer for same convo; includes `issue_summary` + `proposed_fix` for reassigned or previously transferred issues). Serialized across distinct `(agent, convo_id)` pairs in v1. |
+| **`:MunchkinProcess [-all \| <id...>]`** | 1. **Never moves issues to `fixed/`:** if any targeted YAML has `fixed: true`, flags/warns the user to use `:MunchkinApprove` instead.<br>2. Hashes `staging_comments` and compares against `last_processed_comments_hash`; skips any YAML with unchanged comments.<br>3. Pre-flight checks target reachability, marks `pending_updates`, updates hashes, and sends a batched kick per `(agent, convo_id)` (serialized across distinct convos in v1). |
+| **`:MunchkinApprove [-all \| <id...>]`** | Single entry point to close issues: sets `fixed: true` and moves `staged/` → `fixed/`. Accepts `-all` or one/more issue IDs (e.g., `:MunchkinApprove 1 2`). |
+| **`:MunchkinReopen <id...>`** | Reopens completed issues: sets `fixed: false` and moves `fixed/` → `staged/`. |
+| **`:MunchkinTransfer <id> <agent> <convo_prefix>`** | Explicitly reassigns an issue (resolving unique conversation ID prefixes): moves the YAML to `<agent>/<convo_id>/<current_bucket>/`, appends the previous `{agent, convo_id}` to `ownership_history`, and clears stale `pending_updates` on the previous owner. |
+| **`:MunchkinStatus` / `:MunchkinIssues`** | Displays current initialization state, counts, and live sessions, or populates Neovim's quickfix list with `.munchkin/` issue YAMLs. |
+| **`:MunchkinBoard` / `:MunchkinDiff [id]`** | Neovim review helpers: opens the interactive `:MunchkinBoard` dashboard or a working-tree `git diff` scratch buffer scoped to an issue's `files_touched`. |
 
 ### Direct User Deletion (`rm`)
 - If the user deletes any YAML directly on disk (or via Neovim), filesystem reconciliation cleanly drops stale entries from `pending_updates`, `last_processed_comments_hash`, and active consult state in `.state.json`.
@@ -133,10 +136,10 @@ Configuration lives in `.agents/plugins/munchkin/hooks.json` (plus `.agents/plug
 | Hook | Behavior |
 | :--- | :--- |
 | **`SessionStart`** *(refreshed on `PreInvocation` / `Stop`)* | Records/refreshes `{ agent, convo_id, pid, terminal, window_id, cwd }` in `.state.json` (catching `/resume` or `/clear` session switches within the same window). Stamps a readable conversation handle via `ConversationService/UpdateConversation` (`annotations.title`) if no custom title is set. |
-| **`PreToolUse`** | • **If `paused == true`:** immediate `"allow"` pass-through.<br>• **Always (while active):** hard `"deny"` any direct `edit_file`/`write_file` or mutating `run_command` targeting `.munchkin/` or `.agents/plugins/munchkin/`.<br>• **Gated MCP calls:** `"force_ask"` on `munchkin_mark_fixed` and `munchkin_ask_agent`.<br>• **When `staged/` is empty:** hard `"deny"` project `edit_file`/`write_file`; `"allow"` read-only `run_command`; `"ask"` on non-read-only `run_command`.<br>• **When `staged/` is non-empty:** project edits unlocked. |
+| **`PreToolUse`** | • **If paused (repo-wide or this conversation):** immediate `"allow"` pass-through.<br>• **Always (while active):** hard `"deny"` any direct `edit_file`/`write_file` or mutating `run_command` targeting `.munchkin/` or `.agents/plugins/munchkin/`.<br>• **Gated MCP calls:** `"force_ask"` interactively (`"deny"` in headless runs) on `munchkin_mark_fixed` and `munchkin_ask_agent`.<br>• **When `staged/` is empty:** hard `"deny"` project `edit_file`/`write_file`; `"allow"` read-only `run_command`; `"ask"` on non-read-only `run_command`.<br>• **When `staged/` is non-empty:** project edits unlocked, with a cross-agent file-collision soft lock (`"ask"` interactively, `"deny"` headlessly) if another conversation's staged issue already lists that file in `files_touched`. |
 | **`PostToolUse`** | Captures file paths modified by `edit_file`/`write_file` to help populate/verify `files_touched`. |
 | **`PreInvocation`** | Checks `.state.json` consult inbox for the current `(agent, convo_id)` and injects queued async consult replies as `systemMessage` steps before the model runs. |
-| **`Stop`** | Blocks turn exit (`{"decision": "continue", ...}`, bounded by a retry cap via `continuationActive`) **only** when kicked `:stage`/`:process` issues for this `(agent, convo_id)` still have `pending_updates[id] == true` and are not awaiting an open async consult. Normal exploratory chat exits freely. |
+| **`Stop`** | Blocks turn exit (`{"decision": "continue", ...}`, bounded by a retry cap via `continuationActive`) **only** when kicked `:MunchkinStage`/`:MunchkinProcess` issues for this `(agent, convo_id)` still have `pending_updates[id] == true` and are not awaiting an open async consult. Normal exploratory chat exits freely. |
 
 ---
 
@@ -148,7 +151,7 @@ All agent reads/mutations of `.munchkin/` go through a local stdio MCP server co
 - `munchkin_list_issues` / `munchkin_search_issues`: Scans `.munchkin/` directly and returns compact matching metadata (replaces `issues.json`).
 - `munchkin_get_issue`: Reads the full YAML (and consult transcript if present) for a given `id`.
 - `munchkin_update_staging`: Updates `staging`, `files_touched`, and clears `pending_updates[id]`.
-- `munchkin_sync_comments`: Syncs terminal-side feedback into `staging_comments` **and** updates `last_processed_comments_hash` so `:process -all` will not wastefully re-kick unchanged comments.
+- `munchkin_sync_comments`: Syncs terminal-side feedback into `staging_comments` **and** updates `last_processed_comments_hash` so `:MunchkinProcess -all` will not wastefully re-kick unchanged comments.
 - `munchkin_mark_fixed`: Requests user approval (`force_ask` in `PreToolUse`) to move a staged issue to `fixed/`.
 - `munchkin_ask_agent`: Gated by `force_ask`; dispatches an asynchronous consultation to `(target_agent, target_convo_id)` via `consults/<id>.convo.txt`.
 - `munchkin_reply_consult`: Appends a reply to `consults/<id>.convo.txt` and dispatches/queues delivery back to the requesting agent.
@@ -164,7 +167,7 @@ Terminal interaction sits behind a pluggable adapter interface (`find_session`, 
 1. **Live `agy` on `<convo_id>` in a controllable terminal (verified live in `foreground_processes` and idle):**
    - Kick live via PTY bracketed paste + delayed `Enter`.
 2. **Live `agy` on `<convo_id>` in an uncontrollable/unsupported terminal (or busy on an incompatible prompt):**
-   - **Refuse pre-flight** and report clearly. Never spawn a parallel headless `--resume -p` against an already-open conversation. User can close that terminal (allowing headless dispatch) or `:transfer` ownership.
+   - **Refuse pre-flight** and report clearly. Never spawn a parallel headless `--resume -p` against an already-open conversation. User can close that terminal (allowing headless dispatch) or `:MunchkinTransfer` ownership.
 3. **No live `agy` process running `<convo_id>`:**
    - Dispatch headlessly in the background: `agy --resume <convo_id> -p "<msg>"` (with appropriate non-interactive tool mode and readable session title handle so the user can `/resume` into it anytime later).
 

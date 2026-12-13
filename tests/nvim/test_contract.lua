@@ -4,7 +4,9 @@ return function(T)
 
   local EXPECTED_USER_CMDS = {
     MunchkinApprove = true,
+    MunchkinBoard = true,
     MunchkinClear = true,
+    MunchkinDiff = true,
     MunchkinInit = true,
     MunchkinIssues = true,
     MunchkinPause = true,
@@ -18,6 +20,7 @@ return function(T)
 
   local EXPECTED_CONFIG_LEAVES = {
     ["auto_init"] = true,
+    ["headless_skip_permissions"] = true,
     ["python_cmd"] = true,
     ["watch"] = true,
   }

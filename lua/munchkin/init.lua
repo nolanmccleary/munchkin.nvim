@@ -5,7 +5,122 @@ local config = require("munchkin.config")
 local M = {
   _did_setup = false,
   _watcher = nil,
+  _status_cache = {},
 }
+
+local function read_text_uv(path)
+  local fd = vim.uv.fs_open(path, "r", 438)
+  if not fd then
+    return nil
+  end
+  local stat = vim.uv.fs_fstat(fd)
+  local data = stat and vim.uv.fs_read(fd, stat.size, 0) or nil
+  vim.uv.fs_close(fd)
+  return data
+end
+
+local function count_bucket_yamls(m_dir)
+  local counts = { issues = 0, staged = 0, fixed = 0 }
+  local ad = vim.uv.fs_scandir(m_dir)
+  if not ad then
+    return counts
+  end
+  while true do
+    local agent_name, atype = vim.uv.fs_scandir_next(ad)
+    if not agent_name then
+      break
+    end
+    if atype == "directory" and agent_name ~= "consults" and not agent_name:match("^%.") then
+      local cd = vim.uv.fs_scandir(m_dir .. "/" .. agent_name)
+      if cd then
+        while true do
+          local convo_name, ctype = vim.uv.fs_scandir_next(cd)
+          if not convo_name then
+            break
+          end
+          if ctype == "directory" and not convo_name:match("^%.") then
+            for bucket, _ in pairs(counts) do
+              local bd = vim.uv.fs_scandir(m_dir .. "/" .. agent_name .. "/" .. convo_name .. "/" .. bucket)
+              if bd then
+                while true do
+                  local fname, ftype = vim.uv.fs_scandir_next(bd)
+                  if not fname then
+                    break
+                  end
+                  if ftype == "file" and fname:match("%.yaml$") then
+                    counts[bucket] = counts[bucket] + 1
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  return counts
+end
+
+function M.statusline(repo_root)
+  local repo = repo_root or cli.repo_root()
+  local state_file = repo .. "/.munchkin/.state.json"
+  local st_stat = vim.uv.fs_stat(state_file)
+  if not st_stat then
+    M._status_cache[repo] = nil
+    return ""
+  end
+
+  local now = vim.uv.hrtime()
+  local cached = M._status_cache[repo]
+  local mtime_key = tostring(st_stat.mtime.sec) .. ":" .. tostring(st_stat.mtime.nsec)
+  if cached and cached.mtime == mtime_key and (now - cached.ts) < 1000000000 then
+    return cached.text
+  end
+
+  local raw = read_text_uv(state_file)
+  if not raw then
+    return ""
+  end
+  local ok_dec, st = pcall(vim.json.decode, raw)
+  if not ok_dec or type(st) ~= "table" then
+    return ""
+  end
+
+  local text
+  if st.paused then
+    text = "Munchkin [PAUSED]"
+  else
+    local running = 0
+    for _, sess in pairs(st.sessions or {}) do
+      if type(sess) == "table" and sess.run_state == "running" then
+        running = running + 1
+      end
+    end
+    local paused_n = #(st.paused_sessions or {})
+    local counts = count_bucket_yamls(repo .. "/.munchkin")
+    local parts = {}
+    if running > 0 then
+      table.insert(parts, string.format("%d running", running))
+    end
+    if paused_n > 0 then
+      table.insert(parts, string.format("%d paused", paused_n))
+    end
+    if counts.staged > 0 then
+      table.insert(parts, string.format("%d staged", counts.staged))
+    end
+    if counts.issues > 0 then
+      table.insert(parts, string.format("%d %s", counts.issues, counts.issues == 1 and "issue" or "issues"))
+    end
+    if #parts == 0 then
+      text = "Munchkin: idle"
+    else
+      text = "Munchkin: " .. table.concat(parts, " · ")
+    end
+  end
+
+  M._status_cache[repo] = { ts = now, mtime = mtime_key, text = text }
+  return text
+end
 
 function M.defaults()
   return vim.deepcopy(config.defaults)

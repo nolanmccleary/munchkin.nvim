@@ -25,9 +25,13 @@ local function build_cmd(args)
   local cur_pp = vim.env.PYTHONPATH
   local py_dir = root .. "/python"
   local pp = (cur_pp and cur_pp ~= "") and (py_dir .. ":" .. cur_pp) or py_dir
+  local env = { PYTHONPATH = pp }
+  if config.options.headless_skip_permissions then
+    env.MUNCHKIN_HEADLESS_SKIP_PERMISSIONS = "1"
+  end
   return cmd, {
     cwd = M.repo_root(),
-    env = { PYTHONPATH = pp },
+    env = env,
     text = true,
   }
 end

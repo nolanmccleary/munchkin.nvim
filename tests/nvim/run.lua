@@ -11,6 +11,7 @@ local T = {
 
 local LUA_MODULES = {
   "munchkin",
+  "munchkin.board",
   "munchkin.cli",
   "munchkin.commands",
   "munchkin.config",
@@ -164,6 +165,7 @@ local DOMAIN_FILES = {
   "tests/nvim/test_config.lua",
   "tests/nvim/test_cli.lua",
   "tests/nvim/test_commands.lua",
+  "tests/nvim/test_board.lua",
   "tests/nvim/test_watcher.lua",
   "tests/nvim/test_health.lua",
   "tests/nvim/test_contract.lua", -- Must run last so call witnesses observe all prior suites

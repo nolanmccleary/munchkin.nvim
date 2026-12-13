@@ -112,12 +112,12 @@ class TestStoreLifecycle(unittest.TestCase):
         p_skip2 = store.process_issues(self.repo, [], True, ok_pf, disp)
         self.assertEqual(p_skip2["skipped_unchanged"], [0])
 
-        # sync_comments updates hash so :process -all does not re-kick
+        # sync_comments updates hash so :MunchkinProcess -all does not re-kick
         store.sync_comments(self.repo, 0, "Synced from terminal")
         p_skip3 = store.process_issues(self.repo, [], True, ok_pf, disp)
         self.assertEqual(p_skip3["skipped_unchanged"], [0])
 
-        # Setting fixed: true manually makes :process flag without moving
+        # Setting fixed: true manually makes :MunchkinProcess flag without moving
         rec = store.get_issue(self.repo, 0)
         data = loads_issue_yaml(rec.path.read_text(encoding="utf-8"))
         data["fixed"] = True
@@ -128,7 +128,7 @@ class TestStoreLifecycle(unittest.TestCase):
         self.assertEqual(p_flag["flagged_fixed"], [0])
         self.assertEqual(store.get_issue(self.repo, 0).bucket, "staged")
 
-        # :approve moves staged -> fixed; :reopen moves fixed -> staged
+        # :MunchkinApprove moves staged -> fixed; :MunchkinReopen moves fixed -> staged
         store.approve_issues(self.repo, [0], False)
         rec_fixed = store.get_issue(self.repo, 0)
         self.assertEqual(rec_fixed.bucket, "fixed")
@@ -139,7 +139,7 @@ class TestStoreLifecycle(unittest.TestCase):
         self.assertEqual(rec_reopened.bucket, "staged")
         self.assertFalse(rec_reopened.data["fixed"])
 
-        # :transfer preserves bucket and records history
+        # :MunchkinTransfer preserves bucket and records history
         store.transfer_issue(self.repo, 0, "codex", "cx-7")
         rec_xfer = store.get_issue(self.repo, 0)
         self.assertEqual(rec_xfer.agent, "codex")
@@ -205,6 +205,57 @@ class TestStoreLifecycle(unittest.TestCase):
         store.record_touched_file(self.repo, "agy", "c2", "app/store.py")
         updated = store.update_staging(self.repo, rec.id, "Implemented repr", ["app/store.py"])
         self.assertEqual(updated.data["files_touched"], ["app/store.py"])
+
+    def test_prefix_resolution_per_session_pause_and_collisions(self):
+        store.register_session(self.repo, "agy", "487abc85-fda0-43fc-afcb-7a7835c857ed")
+        store.register_session(self.repo, "agy", "487xyz99-0000-0000-0000-000000000001")
+        store.register_session(self.repo, "agy", "3d73d3f7-a11c-4945-92bb-8d94aef601d6")
+
+        # Unique prefix resolves; ambiguous prefix fails cleanly; unknown allowed on transfer
+        r0 = store.create_issue(self.repo, "agy", "3d73d3f7-a11c-4945-92bb-8d94aef601d6", "Pfx", "S", "F")
+        tr = store.transfer_issue(self.repo, r0.id, "agy", "487abc")
+        self.assertEqual(tr["transferred"]["convo_id"], "487abc85-fda0-43fc-afcb-7a7835c857ed")
+
+        with self.assertRaises(store.MunchkinError):
+            store.transfer_issue(self.repo, r0.id, "agy", "487")
+
+        tr_new = store.transfer_issue(self.repo, r0.id, "claude", "brand-new-convo")
+        self.assertEqual(tr_new["transferred"]["convo_id"], "brand-new-convo")
+
+        # Per-conversation pause/resume + status_summary
+        p_one = store.pause_env(self.repo, "3d73")
+        self.assertEqual(p_one["paused_session"], "agy:3d73d3f7-a11c-4945-92bb-8d94aef601d6")
+        self.assertFalse(p_one["paused"])
+        self.assertTrue(store.is_paused(store.read_state(self.repo), "agy", "3d73d3f7-a11c-4945-92bb-8d94aef601d6"))
+        self.assertFalse(store.is_paused(store.read_state(self.repo), "agy", "487abc85-fda0-43fc-afcb-7a7835c857ed"))
+
+        summ = store.status_summary(self.repo)
+        self.assertEqual(summ["paused_sessions"], ["agy:3d73d3f7-a11c-4945-92bb-8d94aef601d6"])
+
+        with self.assertRaises(store.MunchkinError):
+            store.pause_env(self.repo, "487")
+        with self.assertRaises(store.MunchkinError):
+            store.pause_env(self.repo, "does-not-exist")
+
+        r_one = store.resume_env(self.repo, "agy/3d73")
+        self.assertEqual(r_one["paused_sessions"], [])
+
+        # Repo-wide resume clears per-session pauses too
+        store.pause_env(self.repo, "3d73")
+        store.pause_env(self.repo)
+        r_all = store.resume_env(self.repo)
+        self.assertEqual(r_all["paused_sessions"], [])
+        self.assertFalse(r_all["paused"])
+
+        # Cross-agent file collision detection
+        r1 = store.create_issue(self.repo, "agy", "487abc85-fda0-43fc-afcb-7a7835c857ed", "Other", "S2", "F2")
+        store.stage_issues(self.repo, [r1.id], False, lambda *a: {"ok": True, "mode": "headless"}, lambda *a: {"ok": True})
+        store.record_touched_file(self.repo, "agy", "487abc85-fda0-43fc-afcb-7a7835c857ed", "app/shared.py")
+
+        cols = store.find_file_collisions(self.repo, "agy", "3d73d3f7-a11c-4945-92bb-8d94aef601d6", "app/shared.py")
+        self.assertEqual(len(cols), 1)
+        self.assertEqual(cols[0]["id"], r1.id)
+        self.assertEqual(store.find_file_collisions(self.repo, "agy", "487abc85-fda0-43fc-afcb-7a7835c857ed", "app/shared.py"), [])
 
 
 if __name__ == "__main__":

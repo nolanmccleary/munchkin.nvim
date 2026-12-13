@@ -297,6 +297,84 @@ class TestHooksAndTransport(unittest.TestCase):
         self.assertNotIn("TMUX", captured["env"])
         self.assertNotIn("ANTIGRAVITY_CONVERSATION_ID", captured["env"])
 
+        # --dangerously-skip-permissions omitted by default, appended when opt-in env is set
+        self.assertNotIn("--dangerously-skip-permissions", captured["cmd"])
+        captured2 = {}
+
+        def fake_run2(cmd, **kwargs):
+            captured2["cmd"] = cmd
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="ok", stderr="")
+
+        with mock.patch.dict(os.environ, {"MUNCHKIN_HEADLESS_SKIP_PERMISSIONS": "1"}):
+            with mock.patch("subprocess.run", side_effect=fake_run2):
+                res2 = transport.dispatch_target(
+                    self.repo, "agy", "target-1", "Do work", {"mode": "headless"}, []
+                )
+        self.assertTrue(res2["ok"])
+        self.assertIn("--dangerously-skip-permissions", captured2["cmd"])
+
+    def test_per_session_pause_and_cross_agent_file_collision_guard(self):
+        store.register_session(self.repo, "agy", "c-paused")
+        store.register_session(self.repo, "agy", "c-locked")
+        store.pause_env(self.repo, "c-paused")
+
+        # c-paused is allowed to edit; c-locked stays denied
+        res_p = hooks.handle_hook(
+            "PreToolUse",
+            {
+                "workspacePaths": [str(self.repo)],
+                "conversationId": "c-paused",
+                "cwd": str(self.repo),
+                "toolCall": {"name": "edit_file", "args": {"Path": str(self.repo / "foo.py")}},
+            },
+        )
+        self.assertEqual(res_p["decision"], "allow")
+
+        res_l = hooks.handle_hook(
+            "PreToolUse",
+            {
+                "workspacePaths": [str(self.repo)],
+                "conversationId": "c-locked",
+                "cwd": str(self.repo),
+                "toolCall": {"name": "edit_file", "args": {"Path": str(self.repo / "foo.py")}},
+            },
+        )
+        self.assertEqual(res_l["decision"], "deny")
+
+        # Stage one issue in c-paused touching shared.py and one in c-locked
+        store.resume_env(self.repo)
+        r_a = store.create_issue(self.repo, "agy", "c-paused", "A", "S", "F")
+        r_b = store.create_issue(self.repo, "agy", "c-locked", "B", "S", "F")
+        store.stage_issues(self.repo, [r_a.id, r_b.id], False, lambda *a: {"ok": True, "mode": "headless"}, lambda *a: {"ok": True})
+        store.record_touched_file(self.repo, "agy", "c-paused", "src/shared.py")
+
+        # Interactively: collision asks confirmation; headlessly: denies
+        payload_col = {
+            "workspacePaths": [str(self.repo)],
+            "conversationId": "c-locked",
+            "cwd": str(self.repo),
+            "toolCall": {"name": "edit_file", "args": {"Path": str(self.repo / "src" / "shared.py")}},
+        }
+        res_col = hooks.handle_hook("PreToolUse", payload_col)
+        self.assertEqual(res_col["decision"], "ask")
+        self.assertIn("collision", res_col["reason"].lower())
+
+        with mock.patch.dict(os.environ, {"MUNCHKIN_HEADLESS": "1"}):
+            res_col_hl = hooks.handle_hook("PreToolUse", payload_col)
+            self.assertEqual(res_col_hl["decision"], "deny")
+
+        # Editing an untouched file proceeds normally
+        res_ok = hooks.handle_hook(
+            "PreToolUse",
+            {
+                "workspacePaths": [str(self.repo)],
+                "conversationId": "c-locked",
+                "cwd": str(self.repo),
+                "toolCall": {"name": "edit_file", "args": {"Path": str(self.repo / "src" / "other.py")}},
+            },
+        )
+        self.assertEqual(res_ok["decision"], "allow")
+
 
 if __name__ == "__main__":
     unittest.main()

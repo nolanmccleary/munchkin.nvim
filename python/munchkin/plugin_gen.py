@@ -32,9 +32,10 @@ This repository uses **Munchkin** to coordinate issue tracking, staged fixes, an
      - `munchkin_list_issues`: `{optional "agent", optional "convo_id", optional "bucket"}`
      - `munchkin_search_issues`: `{"query", optional "agent", optional "convo_id", optional "bucket"}`
      - `munchkin_get_issue`: `{"issue_id"}`
-     - `munchkin_update_staging`: `{"issue_id", "staging", optional "files_touched": [...]}`
+     - `munchkin_update_staging`: `{"issue_id", "staging", optional "files_touched": [...]}` (or batch `{"updates": [{"issue_id", "staging", optional "files_touched"}, ...]}`)
      - `munchkin_sync_comments`: `{"issue_id", "staging_comments"}`
      - `munchkin_mark_fixed`: `{"issue_id"}` (requires user confirmation)
+     - `munchkin_drop_issue`: `{"issue_id", optional "reason"}` (requires user confirmation to delete obsolete/superseded issues)
      - `munchkin_ask_agent`: `{"issue_id", "target_agent", "target_convo_id", "question"}` (requires user confirmation)
      - `munchkin_reply_consult`: `{"issue_id", "reply_to_agent", "reply_to_convo_id", "answer"}`
 2. **Propose before editing project code:**

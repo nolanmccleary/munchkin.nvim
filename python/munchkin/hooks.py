@@ -152,27 +152,57 @@ def _is_protected_path(target: Path, repo_root: Path) -> bool:
     return any(resolved == root or root in resolved.parents for root in protected_roots)
 
 
+def _strip_devnull_stderr(command: str) -> str:
+    return re.sub(r"(?:\s|^)2>\s*/dev/null(?=\s|$)", " ", command or "").strip()
+
+
+def _is_munchkin_exclusion_only(tokens: list[str]) -> bool:
+    """Return True if every `.munchkin` reference in `tokens` is an exclusion/ignore pattern."""
+    if any(t in {"-delete", "-exec", "-execdir", "-ok", "-okdir"} for t in tokens):
+        return False
+    saw_munchkin = False
+    for i, tok in enumerate(tokens):
+        if ".munchkin" not in tok and "plugins/munchkin" not in tok:
+            continue
+        saw_munchkin = True
+        if tok.startswith("!") or tok.startswith("--exclude") or tok.startswith("--ignore"):
+            continue
+        if i >= 1 and tokens[i - 1] in {"--exclude", "--exclude-dir", "--ignore", "-I"}:
+            continue
+        if i >= 2 and tokens[i - 1] in {"-path", "-ipath", "-wholename", "-iwholename", "-name", "-iname"} and tokens[i - 2] in {"-not", "!"}:
+            continue
+        if i + 1 < len(tokens) and tokens[i + 1] == "-prune":
+            continue
+        return False
+    return saw_munchkin
+
+
 def _commands_mutate_munchkin(command: str) -> bool:
     """Check if a shell command writes to or deletes `.munchkin` or plugin files."""
-    if ".munchkin" not in command and "plugins/munchkin" not in command:
+    cleaned = _strip_devnull_stderr(command)
+    if ".munchkin" not in cleaned and "plugins/munchkin" not in cleaned:
         return False
-    if any(op in command for op in (">", ">>", "sed -i", "perl -i")):
+    if re.search(r"(?:>>|>)\s*\S*(?:\.munchkin|plugins/munchkin)", cleaned):
         return True
     try:
-        tokens = shlex.split(command)
+        tokens = shlex.split(cleaned)
     except ValueError:
         return True
     for tok in tokens:
         base = os.path.basename(tok).lower()
         if base in MUTATION_TOKENS:
             return True
+    if _is_munchkin_exclusion_only(tokens):
+        return False
+    if any(op in cleaned for op in (">", ">>", "sed -i", "perl -i")):
+        return True
     # Allow explicit read-only commands on `.munchkin`
-    return not is_readonly_shell(command)
+    return not is_readonly_shell(cleaned)
 
 
 def is_readonly_shell(command: str) -> bool:
     """Strictly allow only simple read-only shell commands/pipelines."""
-    cmd = (command or "").strip()
+    cmd = _strip_devnull_stderr(command)
     if not cmd:
         return True
     # Reject redirections, subshells, command substitution, and single-& backgrounding
@@ -370,6 +400,21 @@ def _handle_munchkin_mcp_pretool(
             resp["overwrite"] = overwrite
         return resp
 
+    if "munchkin_drop_issue" in mcp_tool:
+        if os.environ.get("MUNCHKIN_HEADLESS") == "1":
+            return {
+                "decision": "deny",
+                "reason": "Munchkin: headless runs cannot interactively approve dropping issues.",
+            }
+        _refresh_session(repo_root, convo_id, cwd, "awaiting_permission", refresh_payload)
+        resp = {
+            "decision": "force_ask",
+            "reason": "Munchkin: explicit user approval required to drop/delete an issue.",
+        }
+        if overwrite:
+            resp["overwrite"] = overwrite
+        return resp
+
     if "munchkin_ask_agent" in mcp_tool:
         if os.environ.get("MUNCHKIN_HEADLESS") == "1":
             return {
@@ -392,6 +437,29 @@ def _handle_munchkin_mcp_pretool(
     return resp
 
 
+def _payload_has_bg_task(payload: dict[str, Any], tool_name: str = "") -> bool:
+    """Detect active background tasks or backgrounded tool calls so Stop allows waiting."""
+    for k in ("activeTasks", "backgroundTasks", "pendingTasks"):
+        v = payload.get(k)
+        if (isinstance(v, list) and len(v) > 0) or (isinstance(v, int) and v > 0):
+            return True
+    if tool_name in {"invoke_subagent", "run_workflow"}:
+        return True
+    if tool_name == "run_command":
+        if payload.get("background"):
+            return True
+        args = (payload.get("toolCall") or {}).get("args") or {}
+        if args.get("IsDaemon"):
+            return True
+        for k in ("output", "result", "toolResult", "response"):
+            v = payload.get(k)
+            if v is not None:
+                text = (v if isinstance(v, str) else json.dumps(v)).lower()
+                if "running as a background task" in text or "background task with task id" in text:
+                    return True
+    return False
+
+
 def handle_hook(event_name: str, payload: dict[str, Any]) -> dict[str, Any]:
     """Handle an agy lifecycle hook event and return the JSON response payload."""
     repo_root = resolve_repo_root(payload)
@@ -411,10 +479,13 @@ def handle_hook(event_name: str, payload: dict[str, Any]) -> dict[str, Any]:
 
     if event_name == "PreInvocation":
         _refresh_session(repo_root, convo_id, cwd, "running", payload)
-        if payload.get("invocationNum") == 1 and convo_id:
+        if convo_id:
             try:
                 with store._locked_state(repo_root) as st:
-                    st.get("stop_retries", {}).pop(store.session_key("agy", convo_id), None)
+                    sk = store.session_key("agy", convo_id)
+                    st.get("bg_task_awaits", {}).pop(sk, None)
+                    if payload.get("invocationNum") == 1:
+                        st.get("stop_retries", {}).pop(sk, None)
             except store.MunchkinError:
                 pass
         inbox_items = store.drain_inbox(repo_root, "agy", convo_id) if convo_id else []
@@ -519,6 +590,9 @@ def handle_hook(event_name: str, payload: dict[str, Any]) -> dict[str, Any]:
             return {}
         tool_call = payload.get("toolCall") or {}
         tool_name = str(tool_call.get("name", "")).lower()
+        if convo_id and _payload_has_bg_task(payload, tool_name):
+            with store._locked_state(repo_root) as locked:
+                locked.setdefault("bg_task_awaits", {})[store.session_key("agy", convo_id)] = True
         if tool_name in FILE_WRITE_TOOLS and convo_id:
             base_dir = Path(cwd) if cwd else repo_root
             target = _extract_target_path(tool_call.get("args") or {}, base_dir)
@@ -538,6 +612,11 @@ def handle_hook(event_name: str, payload: dict[str, Any]) -> dict[str, Any]:
             return {"decision": "allow"}
 
         sk = store.session_key("agy", convo_id)
+        if _payload_has_bg_task(payload) or st.get("bg_task_awaits", {}).get(sk):
+            with store._locked_state(repo_root) as locked:
+                locked.get("bg_task_awaits", {}).pop(sk, None)
+            return {"decision": "allow"}
+
         staged = store.scan_issues(repo_root, agent="agy", convo_id=convo_id, bucket="staged")
         pending_map = st.get("pending_updates", {})
         awaits = set(st.get("consults", {}).get("open_awaits", {}).get(sk, []))

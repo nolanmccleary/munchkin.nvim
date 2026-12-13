@@ -1,4 +1,5 @@
 local cli = require("munchkin.cli")
+local windows = require("munchkin.windows")
 
 local M = {}
 
@@ -185,13 +186,18 @@ local function open_diff_scratch(repo_path, iss, diff_lines)
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, diff_lines)
   vim.bo[buf].modifiable = false
 
-  local cur_name = vim.api.nvim_buf_get_name(0)
-  if cur_name:match("munchkin://board$") and #vim.api.nvim_tabpage_list_wins(0) == 1 then
-    vim.cmd("vsplit")
-  elseif vim.api.nvim_get_current_buf() ~= buf then
-    vim.cmd("split")
+  local target_win = nil
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    if vim.api.nvim_win_get_buf(win) == buf then
+      target_win = win
+      break
+    end
   end
-  vim.api.nvim_win_set_buf(0, buf)
+  if target_win then
+    vim.api.nvim_set_current_win(target_win)
+  else
+    windows.open_rhs_vsplit(buf)
+  end
   vim.b[buf].munchkin_diff_repo = repo_path
   return buf
 end
@@ -443,35 +449,21 @@ function M.register()
   end, { nargs = 0 })
 
   vim.api.nvim_create_user_command("MunchkinIssues", function(opts)
-    local args = { "list", "--repo", repo() }
-    if opts.args ~= "" then
-      table.insert(args, "--bucket")
-      table.insert(args, opts.args)
-    end
-    local ok, data = cli.run_sync(args)
-    if not ok then
-      notify_err(format_err(data))
-      return
-    end
-    local qf = {}
-    for _, iss in ipairs(data.issues or {}) do
-      table.insert(qf, {
-        filename = iss.path,
-        lnum = 1,
-        col = 1,
-        text = string.format("#%d [%s] (%s/%s) %s", iss.id, iss.bucket, iss.agent, iss.convo_id:sub(1, 8), iss.title),
-      })
-    end
-    vim.fn.setqflist({}, " ", { title = "Munchkin Issues", items = qf })
-    if #qf == 0 then
-      notify_info("no issues found")
-    else
-      vim.cmd("copen")
-    end
-  end, { nargs = "?" })
+    local tab = (opts.args ~= "" and opts.args) or nil
+    require("munchkin.board").open(tab)
+  end, {
+    nargs = "?",
+    complete = function(arg_lead)
+      return filter_prefix({ "pending", "staged", "fixed" }, arg_lead)
+    end,
+  })
 
   vim.api.nvim_create_user_command("MunchkinBoard", function()
     require("munchkin.board").open()
+  end, { nargs = 0 })
+
+  vim.api.nvim_create_user_command("MunchkinIssue", function()
+    require("munchkin.issue").open()
   end, { nargs = 0 })
 
   vim.api.nvim_create_user_command("MunchkinDiff", function(opts)

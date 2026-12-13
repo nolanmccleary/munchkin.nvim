@@ -61,16 +61,25 @@ and local AI coding agents (starting with Antigravity `agy`).
                                                              *:MunchkinStatus*
 :MunchkinStatus         Display initialization state, counts, and sessions.
 
+                                                              *:MunchkinIssue*
+:MunchkinIssue          Open the floating issue composer: select a known
+                        agent session (`<Space>`), write a description, and
+                        press `<CR>` to kick it to the agent to spec out via
+                        `munchkin_create_issue`.
+
                                                              *:MunchkinIssues*
-:MunchkinIssues [bucket]
-                        Populate the quickfix list with `.munchkin/` YAMLs.
+:MunchkinIssues [tab]   Open the two-pane interactive issue UI (LHS columns
+                        `pending`/`staged`/`fixed` via `<Left>`/`<Right>`,
+                        RHS rendered card with `[ ] Stage`/`Approve`/`Re-stage`,
+                        `Comments`, `[ ] Drop`, circular cursor lock, and
+                        `c` batched submit; `<CR>` enters the RHS card).
 
                                                               *:MunchkinBoard*
-:MunchkinBoard          Open the interactive Munchkin dashboard buffer.
+:MunchkinBoard          Alias for `:MunchkinIssues`.
 
                                                                *:MunchkinDiff*
-:MunchkinDiff [{id}]    Open a working-tree diff scoped to the issue's
-                        `files_touched`.
+:MunchkinDiff [{id}]    Open a working-tree diff on the RHS scoped to the
+                        issue's `files_touched`.
 
 ==============================================================================
 3. CONFIGURATION                                             *munchkin-config*
@@ -82,6 +91,10 @@ Pass options to `require("munchkin").setup(opts)`:
   `watch`                     (boolean, default `true`): Watch `.munchkin/`.
   `headless_skip_permissions` (boolean, default `false`): Allow commands in
                               headless `agy` runs while hooks stay active.
+  `color_pending`             (string, default `"#6366f1"`): Pending color.
+  `color_staged`              (string, default `"#14b8a6"`): Staged color.
+  `color_fixed`               (string, default `"#22c55e"`): Fixed color.
+  `color_cursor`              (string, default `"#eab308"`): Cursor color.
 
 Statusline helper: `require("munchkin").statusline()`.
 
@@ -96,6 +109,7 @@ Local stdio MCP tools exposed to agents:
   - `munchkin_update_staging`
   - `munchkin_sync_comments`
   - `munchkin_mark_fixed`
+  - `munchkin_drop_issue`
   - `munchkin_ask_agent`
   - `munchkin_reply_consult`
 

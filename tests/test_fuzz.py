@@ -31,6 +31,7 @@ FUZZED_MCP_TOOLS = (
     "munchkin_update_staging",
     "munchkin_sync_comments",
     "munchkin_mark_fixed",
+    "munchkin_drop_issue",
     "munchkin_ask_agent",
     "munchkin_reply_consult",
 )
@@ -175,14 +176,19 @@ class TestFuzz(unittest.TestCase):
                         "munchkin_list_issues": {},
                         "munchkin_search_issues": {"query": rng.choice(["Seed", "S", "missing"])},
                         "munchkin_get_issue": {"issue_id": iid},
-                        "munchkin_update_staging": {"issue_id": iid, "staging": f"round {i}", "files_touched": ["a.py"]},
+                        "munchkin_update_staging": (
+                            {"updates": [{"issue_id": iid, "staging": f"batch {i}", "files_touched": ["b.py"]}]}
+                            if i % 2 == 1
+                            else {"issue_id": iid, "staging": f"round {i}", "files_touched": ["a.py"]}
+                        ),
                         "munchkin_sync_comments": {"issue_id": iid, "staging_comments": f"note {i}"},
                         "munchkin_mark_fixed": {"issue_id": iid},
+                        "munchkin_drop_issue": {"issue_id": iid, "reason": "superseded"},
                         "munchkin_ask_agent": {"issue_id": iid, "target_agent": "agy", "target_convo_id": "c-other", "question": "q?", "caller_convo_id": "c-fuzz"},
                         "munchkin_reply_consult": {"issue_id": iid, "reply_to_agent": "agy", "reply_to_convo_id": "c-fuzz", "answer": "a!", "responder_convo_id": "c-other"},
                     }
-                    # Keep consults within round cap for long scales
-                    if tname == "munchkin_ask_agent":
+                    # Keep consults within round cap and avoid deleting main seeded issue
+                    if tname in {"munchkin_ask_agent", "munchkin_drop_issue"}:
                         args_map[tname]["issue_id"] = store.create_issue(repo, "agy", "c-fuzz", f"Q{i}", "S", "P").id
                     resp = mcp_server.handle_rpc_message(
                         repo,

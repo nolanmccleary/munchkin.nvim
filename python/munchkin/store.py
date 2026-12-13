@@ -47,6 +47,14 @@ class IssueRecord:
             "path": str(self.path),
         }
 
+    def detail_dict(self) -> dict[str, Any]:
+        out = self.summary_dict()
+        out["issue_summary"] = str(self.data.get("issue_summary") or "")
+        out["proposed_fix"] = str(self.data.get("proposed_fix") or "")
+        out["staging"] = str(self.data.get("staging") or "")
+        out["staging_comments"] = str(self.data.get("staging_comments") or "")
+        return out
+
 
 def munchkin_dir(repo_root: Path) -> Path:
     return repo_root / ".munchkin"
@@ -87,6 +95,7 @@ def _default_state() -> dict[str, Any]:
         "last_processed_comments_hash": {},
         "pending_updates": {},
         "stop_retries": {},
+        "bg_task_awaits": {},
         "consults": {
             "open_awaits": {},
             "inbox": {},
@@ -536,22 +545,76 @@ def _resolve_target_owner(rec: IssueRecord) -> tuple[str, str, bool]:
     return rec.agent, rec.convo_id, False
 
 
-def _build_stage_prompt(items: list[tuple[IssueRecord, bool]]) -> str:
+def _build_stage_prompt(
+    items: list[tuple[IssueRecord, bool]],
+    comments_by_id: dict[int, str] | None = None,
+) -> str:
     lines = ["Munchkin :MunchkinStage — work the following staged issue(s):"]
+    comments_map = comments_by_id or {}
     for rec, reassigned in items:
+        title = str(rec.data.get("title", ""))
+        comment = str(comments_map.get(rec.id, "")).strip()
         if reassigned:
             history = rec.data.get("ownership_history") or []
             if history and isinstance(history[-1], dict):
-                prev = f"{history[-1].get('agent', '')}/{history[-1].get('convo_id', '')}"
+                prev_a = history[-1].get("agent", "")
+                prev_c = history[-1].get("convo_id", "")
+                prev = f"{prev_a}/{prev_c}"
             else:
                 prev = f"{rec.agent}/{rec.convo_id}"
+            summary = str(rec.data.get("issue_summary", "")).strip()
+            fix = str(rec.data.get("proposed_fix", "")).strip()
             lines.append(
-                f"\n- Issue #{rec.id} ({rec.data.get('title', '')}) [reassigned from {prev}]:\n"
-                f"  issue_summary: {rec.data.get('issue_summary', '').strip()}\n"
-                f"  proposed_fix: {rec.data.get('proposed_fix', '').strip()}"
+                f"\n- Issue #{rec.id} ({title}) [reassigned from {prev}]:\n"
+                f"  issue_summary: {summary}\n"
+                f"  proposed_fix: {fix}"
             )
         else:
-            lines.append(f"- Issue #{rec.id}: {rec.data.get('title', '')}")
+            lines.append(f"- Issue #{rec.id}: {title}")
+        if comment:
+            lines.append(f"  user_comment:\n  {comment}")
+    lines.append(
+        '\nAfter implementing changes, call munchkin_update_staging (in agy: call_mcp_tool with ServerName="munchkin_munchkin", ToolName="munchkin_update_staging") for each issue with your staging summary and files_touched.'
+    )
+    return "\n".join(lines)
+
+
+def _build_batch_prompt(actions: list[dict[str, Any]]) -> str:
+    lines = ["Munchkin batch dispatch — work the following issue(s):"]
+    for item in actions:
+        kind = item["kind"]
+        rec: IssueRecord = item["rec"]
+        comment = str(item.get("comment") or "").strip()
+        title = str(rec.data.get("title", ""))
+        if kind == "stage":
+            if item.get("reassigned"):
+                history = rec.data.get("ownership_history") or []
+                if history and isinstance(history[-1], dict):
+                    prev_a = history[-1].get("agent", "")
+                    prev_c = history[-1].get("convo_id", "")
+                    prev = f"{prev_a}/{prev_c}"
+                else:
+                    prev = f"{rec.agent}/{rec.convo_id}"
+                summary = str(rec.data.get("issue_summary", "")).strip()
+                fix = str(rec.data.get("proposed_fix", "")).strip()
+                lines.append(
+                    f"\n- Issue #{rec.id} ({title}) [stage, reassigned from {prev}]:\n"
+                    f"  issue_summary: {summary}\n"
+                    f"  proposed_fix: {fix}"
+                )
+            else:
+                lines.append(f"\n- Issue #{rec.id}: {title} [stage]")
+            if comment:
+                lines.append(f"  user_comment:\n  {comment}")
+        elif kind == "restage":
+            lines.append(f"\n- Issue #{rec.id} ({title}) [re-staged from fixed/]:")
+            if comment:
+                lines.append(f"  user_comment:\n  {comment}")
+        elif kind == "comment":
+            lines.append(
+                f"\n- Issue #{rec.id} ({title}) [review comment]:\n"
+                f"  staging_comments:\n  {comment}"
+            )
     lines.append(
         '\nAfter implementing changes, call munchkin_update_staging (in agy: call_mcp_tool with ServerName="munchkin_munchkin", ToolName="munchkin_update_staging") for each issue with your staging summary and files_touched.'
     )
@@ -804,6 +867,218 @@ def reopen_issues(repo_root: Path, issue_ids: list[int]) -> dict[str, Any]:
     return {"ok": True, "reopened": reopened}
 
 
+def drop_issues(repo_root: Path, issue_ids: list[int]) -> dict[str, Any]:
+    """Delete issue YAML(s) from disk and reconcile `.state.json`."""
+    if not issue_ids:
+        raise MunchkinError("Specify one or more issue IDs to drop.")
+    dropped: list[dict[str, Any]] = []
+    with _locked_state(repo_root) as st:
+        by_id = {r.id: r for r in scan_issues(repo_root)}
+        for iid in issue_ids:
+            rec = by_id.get(int(iid))
+            if rec is None:
+                raise MunchkinError(f"Issue #{iid} not found.")
+            if rec.path.exists():
+                rec.path.unlink()
+            dropped.append({"id": rec.id, "bucket": rec.bucket, "path": str(rec.path)})
+        _reconcile_state_dict(repo_root, st)
+    return {"ok": True, "dropped": dropped}
+
+
+def apply_batch(
+    repo_root: Path,
+    batch: dict[str, Any],
+    preflight_fn: Callable[[Path, str, str, dict[str, Any]], dict[str, Any]],
+    dispatch_fn: Callable[[Path, str, str, str, dict[str, Any], list[IssueRecord]], dict[str, Any]],
+) -> dict[str, Any]:
+    """Atomically apply drop/approve/stage/restage/comment batch and kick per target convo."""
+    raw_drop = [int(x) for x in (batch.get("drop") or [])]
+    drop_set = set(raw_drop)
+    raw_approve = [int(x) for x in (batch.get("approve") or []) if int(x) not in drop_set]
+    approve_set = set(raw_approve)
+
+    def _norm_comment_items(key: str, excluded: set[int]) -> list[tuple[int, str]]:
+        out: list[tuple[int, str]] = []
+        for entry in batch.get(key) or []:
+            if isinstance(entry, dict) and "id" in entry:
+                iid = int(entry["id"])
+                if iid not in excluded:
+                    out.append((iid, str(entry.get("comment") or "")))
+        return out
+
+    stage_reqs = _norm_comment_items("stage", drop_set)
+    restage_reqs = _norm_comment_items("restage", drop_set)
+    comment_reqs = _norm_comment_items("comment", drop_set | approve_set)
+
+    dropped: list[dict[str, Any]] = []
+    approved: list[dict[str, Any]] = []
+    staged: list[dict[str, Any]] = []
+    restaged: list[dict[str, Any]] = []
+    commented: list[dict[str, Any]] = []
+    aborted: list[dict[str, Any]] = []
+    kicks: list[tuple[tuple[str, str], str, dict[str, Any], list[IssueRecord]]] = []
+
+    with _locked_state(repo_root) as st:
+        _reconcile_state_dict(repo_root, st)
+        by_id = {r.id: r for r in scan_issues(repo_root)}
+
+        for iid in raw_drop:
+            rec = by_id.pop(iid, None)
+            if rec is not None:
+                if rec.path.exists():
+                    rec.path.unlink()
+                dropped.append({"id": rec.id, "bucket": rec.bucket, "path": str(rec.path)})
+        if dropped:
+            _reconcile_state_dict(repo_root, st)
+            by_id = {r.id: r for r in scan_issues(repo_root)}
+
+        for iid in raw_approve:
+            rec = by_id.get(iid)
+            if rec is None or rec.bucket != "staged":
+                continue
+            data = dict(rec.data)
+            data["fixed"] = True
+            dest_dir = munchkin_dir(repo_root) / rec.agent / rec.convo_id / "fixed"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest_path = dest_dir / rec.path.name
+            atomic_write_text(dest_path, dumps_issue_yaml(data))
+            if rec.path != dest_path and rec.path.exists():
+                rec.path.unlink()
+            st.get("pending_updates", {}).pop(str(rec.id), None)
+            approved.append({"id": rec.id, "path": str(dest_path)})
+            by_id[iid] = IssueRecord(rec.id, "fixed", rec.agent, rec.convo_id, dest_path, data)
+
+        grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for iid, cmt in stage_reqs:
+            rec = by_id.get(iid)
+            if rec is None or rec.bucket != "issues":
+                continue
+            t_agent, t_convo, reassigned = _resolve_target_owner(rec)
+            grouped.setdefault((t_agent, t_convo), []).append(
+                {"kind": "stage", "rec": rec, "reassigned": reassigned, "comment": cmt}
+            )
+        for iid, cmt in restage_reqs:
+            rec = by_id.get(iid)
+            if rec is None or rec.bucket != "fixed":
+                continue
+            grouped.setdefault((rec.agent, rec.convo_id), []).append(
+                {"kind": "restage", "rec": rec, "reassigned": False, "comment": cmt}
+            )
+        for iid, cmt in comment_reqs:
+            rec = by_id.get(iid)
+            if rec is None or rec.bucket != "staged" or not cmt.strip():
+                continue
+            grouped.setdefault((rec.agent, rec.convo_id), []).append(
+                {"kind": "comment", "rec": rec, "reassigned": False, "comment": cmt}
+            )
+
+        for (t_agent, t_convo), items in grouped.items():
+            pf = preflight_fn(repo_root, t_agent, t_convo, st)
+            if not pf.get("ok"):
+                aborted.append(
+                    {
+                        "agent": t_agent,
+                        "convo_id": t_convo,
+                        "issue_ids": [it["rec"].id for it in items],
+                        "error": pf.get("error", "Target unreachable"),
+                    }
+                )
+                continue
+
+            prompt_actions: list[dict[str, Any]] = []
+            recs_for_group: list[IssueRecord] = []
+            for it in items:
+                kind = it["kind"]
+                rec = it["rec"]
+                cmt = it["comment"]
+                data = dict(rec.data)
+
+                if kind == "stage":
+                    if it["reassigned"]:
+                        history = list(data.get("ownership_history") or [])
+                        history.append({"agent": rec.agent, "convo_id": rec.convo_id})
+                        data["ownership_history"] = history
+                    data.pop("assignee", None)
+                    data.setdefault("files_touched", [])
+                    data.setdefault("staging", "")
+                    if cmt.strip():
+                        data["staging_comments"] = cmt
+                    else:
+                        data.setdefault("staging_comments", "")
+                    dest_dir = munchkin_dir(repo_root) / t_agent / t_convo / "staged"
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    dest_path = dest_dir / rec.path.name
+                    atomic_write_text(dest_path, dumps_issue_yaml(data))
+                    if rec.path != dest_path and rec.path.exists():
+                        rec.path.unlink()
+                    new_rec = IssueRecord(rec.id, "staged", t_agent, t_convo, dest_path, data)
+                    staged.append(new_rec.summary_dict())
+                    needs_ctx = bool(it["reassigned"] or data.get("ownership_history"))
+                    prompt_actions.append(
+                        {"kind": "stage", "rec": new_rec, "reassigned": needs_ctx, "comment": cmt}
+                    )
+                elif kind == "restage":
+                    data["fixed"] = False
+                    data.setdefault("files_touched", [])
+                    data.setdefault("staging", "")
+                    if cmt.strip():
+                        data["staging_comments"] = cmt
+                    else:
+                        data.setdefault("staging_comments", "")
+                    dest_dir = munchkin_dir(repo_root) / rec.agent / rec.convo_id / "staged"
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    dest_path = dest_dir / rec.path.name
+                    atomic_write_text(dest_path, dumps_issue_yaml(data))
+                    if rec.path != dest_path and rec.path.exists():
+                        rec.path.unlink()
+                    new_rec = IssueRecord(rec.id, "staged", rec.agent, rec.convo_id, dest_path, data)
+                    restaged.append(new_rec.summary_dict())
+                    prompt_actions.append(
+                        {"kind": "restage", "rec": new_rec, "reassigned": False, "comment": cmt}
+                    )
+                else:
+                    data["staging_comments"] = cmt
+                    atomic_write_text(rec.path, dumps_issue_yaml(data))
+                    new_rec = IssueRecord(rec.id, "staged", rec.agent, rec.convo_id, rec.path, data)
+                    commented.append(new_rec.summary_dict())
+                    prompt_actions.append(
+                        {"kind": "comment", "rec": new_rec, "reassigned": False, "comment": cmt}
+                    )
+
+                st.setdefault("pending_updates", {})[str(rec.id)] = True
+                st.setdefault("stop_retries", {}).pop(session_key(t_agent, t_convo), None)
+                st.setdefault("last_processed_comments_hash", {})[str(rec.id)] = hash_text(
+                    str(data.get("staging_comments", ""))
+                )
+                recs_for_group.append(new_rec)
+
+            kicks.append(((t_agent, t_convo), _build_batch_prompt(prompt_actions), pf, recs_for_group))
+
+    dispatched: list[dict[str, Any]] = []
+    for (t_agent, t_convo), prompt, pf, recs in kicks:
+        res = dispatch_fn(repo_root, t_agent, t_convo, prompt, pf, recs)
+        dispatched.append(
+            {
+                "agent": t_agent,
+                "convo_id": t_convo,
+                "issue_ids": [r.id for r in recs],
+                **res,
+            }
+        )
+
+    ok = len(aborted) == 0 and all(d.get("ok", False) for d in dispatched)
+    return {
+        "ok": ok,
+        "dropped": dropped,
+        "approved": approved,
+        "staged": staged,
+        "restaged": restaged,
+        "commented": commented,
+        "dispatched": dispatched,
+        "aborted": aborted,
+    }
+
+
 def transfer_issue(
     repo_root: Path,
     issue_id: int,
@@ -847,6 +1122,33 @@ def transfer_issue(
         return {"ok": True, "transferred": updated.summary_dict()}
 
 
+def _apply_staging_update(
+    st: dict[str, Any],
+    rec: IssueRecord,
+    staging: str,
+    files_touched: list[str] | None = None,
+) -> IssueRecord:
+    if rec.bucket != "staged":
+        raise MunchkinError(f"Issue #{rec.id} is in '{rec.bucket}/'; only staged issues can update staging.")
+    data = dict(rec.data)
+    data["staging"] = staging
+    if files_touched:
+        explicit_files = sorted({f for f in files_touched if f})
+        if explicit_files:
+            data["files_touched"] = explicit_files
+    atomic_write_text(rec.path, dumps_issue_yaml(data))
+    st.get("pending_updates", {}).pop(str(rec.id), None)
+    st.get("stop_retries", {}).pop(session_key(rec.agent, rec.convo_id), None)
+    return IssueRecord(
+        id=rec.id,
+        bucket=rec.bucket,
+        agent=rec.agent,
+        convo_id=rec.convo_id,
+        path=rec.path,
+        data=data,
+    )
+
+
 def update_staging(
     repo_root: Path,
     issue_id: int,
@@ -856,25 +1158,30 @@ def update_staging(
     """Update `staging` (and replace `files_touched` when provided) on a staged issue, clearing pending update."""
     with _locked_state(repo_root) as st:
         rec = get_issue(repo_root, issue_id)
-        if rec.bucket != "staged":
-            raise MunchkinError(f"Issue #{issue_id} is in '{rec.bucket}/'; only staged issues can update staging.")
-        data = dict(rec.data)
-        data["staging"] = staging
-        if files_touched:
-            explicit_files = sorted({f for f in files_touched if f})
-            if explicit_files:
-                data["files_touched"] = explicit_files
-        atomic_write_text(rec.path, dumps_issue_yaml(data))
-        st.get("pending_updates", {}).pop(str(issue_id), None)
-        st.get("stop_retries", {}).pop(session_key(rec.agent, rec.convo_id), None)
-        return IssueRecord(
-            id=rec.id,
-            bucket=rec.bucket,
-            agent=rec.agent,
-            convo_id=rec.convo_id,
-            path=rec.path,
-            data=data,
-        )
+        return _apply_staging_update(st, rec, staging, files_touched)
+
+
+def update_staging_batch(
+    repo_root: Path,
+    updates: list[dict[str, Any]],
+) -> list[IssueRecord]:
+    """Update multiple staged issues in a single locked operation."""
+    if not updates:
+        raise MunchkinError("updates list must not be empty.")
+    with _locked_state(repo_root) as st:
+        by_id = {r.id: r for r in scan_issues(repo_root)}
+        targets: list[tuple[IssueRecord, str, list[str] | None]] = []
+        for entry in updates:
+            if not isinstance(entry, dict) or "issue_id" not in entry or "staging" not in entry:
+                raise MunchkinError("Each update entry requires 'issue_id' and 'staging'.")
+            iid = int(entry["issue_id"])
+            rec = by_id.get(iid)
+            if rec is None:
+                raise MunchkinError(f"Issue #{iid} not found.")
+            if rec.bucket != "staged":
+                raise MunchkinError(f"Issue #{iid} is in '{rec.bucket}/'; only staged issues can update staging.")
+            targets.append((rec, str(entry["staging"]), entry.get("files_touched")))
+        return [_apply_staging_update(st, rec, staging, ft) for rec, staging, ft in targets]
 
 
 def sync_comments(repo_root: Path, issue_id: int, staging_comments: str) -> IssueRecord:
@@ -1103,7 +1410,7 @@ def drain_inbox(repo_root: Path, agent: str, convo_id: str) -> list[dict[str, An
     return items
 
 
-def status_summary(repo_root: Path) -> dict[str, Any]:
+def status_summary(repo_root: Path, *, full: bool = False) -> dict[str, Any]:
     if not is_initialized(repo_root):
         return {"ok": True, "initialized": False}
     reconcile_state(repo_root)
@@ -1112,6 +1419,15 @@ def status_summary(repo_root: Path) -> dict[str, Any]:
     counts = {b: 0 for b in BUCKETS}
     for rec in records:
         counts[rec.bucket] = counts.get(rec.bucket, 0) + 1
+    issues_out = [r.detail_dict() if full else r.summary_dict() for r in records]
+    sessions = sorted(
+        st.get("sessions", {}).values(),
+        key=lambda s: (
+            -float(s.get("updated_at", 0.0) or 0.0),
+            str(s.get("agent", "")),
+            str(s.get("convo_id", "")),
+        ),
+    )
     return {
         "ok": True,
         "initialized": True,
@@ -1119,7 +1435,50 @@ def status_summary(repo_root: Path) -> dict[str, Any]:
         "paused_sessions": list(st.get("paused_sessions", [])),
         "next_issue_id": int(st.get("next_issue_id", 0)),
         "counts": counts,
-        "sessions": list(st.get("sessions", {}).values()),
+        "sessions": sessions,
         "pending_updates": st.get("pending_updates", {}),
-        "issues": [r.summary_dict() for r in records],
+        "issues": issues_out,
+    }
+
+
+def kick_message(
+    repo_root: Path,
+    agent: str,
+    convo_id: str,
+    message: str,
+    preflight_fn: Callable[[Path, str, str, dict[str, Any]], dict[str, Any]],
+    dispatch_fn: Callable[[Path, str, str, str, dict[str, Any], list[IssueRecord]], dict[str, Any]],
+) -> dict[str, Any]:
+    """Send an ad-hoc user issue request to an agent conversation so it can spec out an issue."""
+    if not is_initialized(repo_root):
+        raise MunchkinError("Munchkin is not initialized in this repository.")
+    clean_msg = str(message or "").strip()
+    if not clean_msg:
+        raise MunchkinError("Issue description must not be empty.")
+
+    with _locked_state(repo_root) as st:
+        _reconcile_state_dict(repo_root, st)
+        resolved_convo = resolve_convo_id(repo_root, agent, convo_id, allow_new=False, state=st)
+        pf = preflight_fn(repo_root, agent, resolved_convo, st)
+        if not pf.get("ok"):
+            return {
+                "ok": False,
+                "agent": agent,
+                "convo_id": resolved_convo,
+                "error": pf.get("error", "Preflight failed"),
+            }
+
+    prompt = (
+        "Munchkin new issue request from user:\n\n"
+        f"{clean_msg}\n\n"
+        "Investigate this request and spec out the issue using munchkin_create_issue "
+        "(with a clear title, issue_summary, and proposed_fix). "
+        "Do not edit project files until the user stages the issue."
+    )
+    res = dispatch_fn(repo_root, agent, resolved_convo, prompt, pf, [])
+    return {
+        "ok": bool(res.get("ok")),
+        "agent": agent,
+        "convo_id": resolved_convo,
+        **res,
     }

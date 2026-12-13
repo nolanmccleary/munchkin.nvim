@@ -8,6 +8,7 @@ return function(T)
     MunchkinClear = true,
     MunchkinDiff = true,
     MunchkinInit = true,
+    MunchkinIssue = true,
     MunchkinIssues = true,
     MunchkinPause = true,
     MunchkinProcess = true,
@@ -20,6 +21,10 @@ return function(T)
 
   local EXPECTED_CONFIG_LEAVES = {
     ["auto_init"] = true,
+    ["color_cursor"] = true,
+    ["color_fixed"] = true,
+    ["color_pending"] = true,
+    ["color_staged"] = true,
     ["headless_skip_permissions"] = true,
     ["python_cmd"] = true,
     ["watch"] = true,

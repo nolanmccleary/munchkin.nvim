@@ -40,7 +40,8 @@ export XDG_DATA_HOME="$TMP_XDG/data"
 run_nvim_case() {
   local label="$1"
   local script="$2"
-  shift 2
+  local expected_marker="$3"
+  shift 3
   echo "== Headless Neovim ($label) =="
   local out_file="$TMP_XDG/nvim_out.log"
   if ! (cd "$ROOT" && "$NVIM_BIN" --headless -u NONE -i NONE "$@" --cmd "set rtp+=." -l "$script") 2>&1 | tee "$out_file"; then
@@ -50,11 +51,15 @@ run_nvim_case() {
     echo "ERROR: deprecation warning detected in $label" >&2
     return 1
   fi
+  if ! grep -q "$expected_marker" "$out_file"; then
+    echo "ERROR: missing expected marker '$expected_marker' in $label" >&2
+    return 1
+  fi
 }
 
 if [ "$AUDIT" -eq 1 ]; then
-  MUNCHKIN_LUA_COV=1 run_nvim_case "Lua domain + contract + coverage" "tests/test_nvim.lua"
+  MUNCHKIN_LUA_COV=1 run_nvim_case "Lua domain + contract + coverage" "tests/test_nvim.lua" "ALL_MUNCHKIN_NVIM_HEADLESS_TESTS_OK"
 else
-  run_nvim_case "Lua domain + contract" "tests/test_nvim.lua"
+  run_nvim_case "Lua domain + contract" "tests/test_nvim.lua" "ALL_MUNCHKIN_NVIM_HEADLESS_TESTS_OK"
 fi
-run_nvim_case "Lua fuzz suite" "tests/fuzz_lua.lua"
+run_nvim_case "Lua fuzz suite" "tests/fuzz_lua.lua" "LUA_FUZZ_OK"

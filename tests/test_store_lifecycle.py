@@ -257,6 +257,132 @@ class TestStoreLifecycle(unittest.TestCase):
         self.assertEqual(cols[0]["id"], r1.id)
         self.assertEqual(store.find_file_collisions(self.repo, "agy", "487abc85-fda0-43fc-afcb-7a7835c857ed", "app/shared.py"), [])
 
+    def test_drop_full_status_and_apply_batch(self):
+        i0 = store.create_issue(self.repo, "agy", "c1", "Stage me", "Sum0", "Fix0")
+        i1 = store.create_issue(self.repo, "agy", "c1", "Drop me", "Sum1", "Fix1")
+        i2 = store.create_issue(self.repo, "agy", "c2", "Approve me", "Sum2", "Fix2")
+        i3 = store.create_issue(self.repo, "agy", "c1", "Restage me", "Sum3", "Fix3")
+        i4 = store.create_issue(self.repo, "claude", "cl-abort", "Abort me", "Sum4", "Fix4")
+
+        ok_pf = lambda *a: {"ok": True, "mode": "headless"}
+        store.stage_issues(self.repo, [i2.id, i3.id], False, ok_pf, lambda *a: {"ok": True})
+        store.approve_issues(self.repo, [i3.id], False)
+
+        # status_summary(full=True) exposes full text fields for UI rendering
+        full = store.status_summary(self.repo, full=True)
+        by_id = {x["id"]: x for x in full["issues"]}
+        self.assertEqual(by_id[i0.id]["issue_summary"], "Sum0")
+        self.assertEqual(by_id[i0.id]["proposed_fix"], "Fix0")
+
+        # drop_issues removes direct IDs and reconciles
+        store.drop_issues(self.repo, [i4.id])
+        with self.assertRaises(store.MunchkinError):
+            store.get_issue(self.repo, i4.id)
+
+        # Batch: drop #1 (comment ignored), approve #2, stage #0 with comment, restage #3 with comment
+        kicks = []
+
+        def rec_disp(repo, a, c, prompt, pf, recs):
+            kicks.append((a, c, prompt, [r.id for r in recs]))
+            return {"ok": True, "mode": "headless"}
+
+        res = store.apply_batch(
+            self.repo,
+            {
+                "drop": [i1.id],
+                "approve": [i2.id],
+                "stage": [
+                    {"id": i0.id, "comment": "Focus on edge case"},
+                    {"id": i1.id, "comment": "Should be ignored because dropped"},
+                ],
+                "restage": [{"id": i3.id, "comment": "Regression still fails"}],
+            },
+            ok_pf,
+            rec_disp,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual([d["id"] for d in res["dropped"]], [i1.id])
+        self.assertEqual([a["id"] for a in res["approved"]], [i2.id])
+        self.assertEqual([s["id"] for s in res["staged"]], [i0.id])
+        self.assertEqual([r["id"] for r in res["restaged"]], [i3.id])
+
+        # #0 and #3 share (agy, c1) -> combined single batched kick with both comments
+        self.assertEqual(len(kicks), 1)
+        self.assertEqual(sorted(kicks[0][3]), [i0.id, i3.id])
+        self.assertIn("Focus on edge case", kicks[0][2])
+        self.assertIn("Regression still fails", kicks[0][2])
+        self.assertNotIn("Should be ignored", kicks[0][2])
+
+        # Dropped issue gone; approved in fixed/; restaged & staged in staged/
+        with self.assertRaises(store.MunchkinError):
+            store.get_issue(self.repo, i1.id)
+        self.assertEqual(store.get_issue(self.repo, i2.id).bucket, "fixed")
+        r0 = store.get_issue(self.repo, i0.id)
+        r3 = store.get_issue(self.repo, i3.id)
+        self.assertEqual(r0.bucket, "staged")
+        self.assertEqual(r3.bucket, "staged")
+        self.assertFalse(r3.data["fixed"])
+
+        # Pre-flight abort leaves staged/ fixed issue untouched
+        i5 = store.create_issue(self.repo, "agy", "bad-term", "Locked", "S5", "F5")
+        ab_res = store.apply_batch(
+            self.repo,
+            {"stage": [{"id": i5.id, "comment": "Hi"}]},
+            lambda *a: {"ok": False, "error": "uncontrollable"},
+            rec_disp,
+        )
+        self.assertFalse(ab_res["ok"])
+        self.assertEqual(len(ab_res["aborted"]), 1)
+        self.assertEqual(store.get_issue(self.repo, i5.id).bucket, "issues")
+
+    def test_kick_message_validation_preflight_and_prompt(self):
+        store.register_session(self.repo, "agy", "487abc85-1111-2222-3333-000000000000", terminal="tmux", window_id="%1")
+
+        # Empty / whitespace message rejected
+        with self.assertRaises(store.MunchkinError):
+            store.kick_message(
+                self.repo, "agy", "487abc85", "   \n  ",
+                lambda *a: {"ok": True, "mode": "headless"},
+                lambda *a: {"ok": True, "mode": "headless"},
+            )
+
+        # Unknown convo rejected
+        with self.assertRaises(store.MunchkinError):
+            store.kick_message(
+                self.repo, "agy", "nonexistent", "Fix bug",
+                lambda *a: {"ok": True, "mode": "headless"},
+                lambda *a: {"ok": True, "mode": "headless"},
+            )
+
+        # Preflight failure returns structured error without dispatching
+        dispatched = []
+        res_fail = store.kick_message(
+            self.repo,
+            "agy",
+            "487abc85",
+            "Investigate crash in parser",
+            lambda *a: {"ok": False, "error": "terminal unreachable"},
+            lambda *a: dispatched.append(a) or {"ok": True},
+        )
+        self.assertFalse(res_fail["ok"])
+        self.assertIn("unreachable", res_fail["error"])
+        self.assertEqual(len(dispatched), 0)
+
+        # Valid kick sends prompt instructing agent to spec via munchkin_create_issue
+        res_ok = store.kick_message(
+            self.repo,
+            "agy",
+            "487abc85",
+            "  Investigate crash in parser when input is empty  ",
+            lambda *a: {"ok": True, "mode": "headless"},
+            lambda r, a, c, prompt, pf, recs: dispatched.append((a, c, prompt)) or {"ok": True, "mode": "headless"},
+        )
+        self.assertTrue(res_ok["ok"])
+        self.assertEqual(res_ok["convo_id"], "487abc85-1111-2222-3333-000000000000")
+        self.assertEqual(len(dispatched), 1)
+        self.assertIn("Investigate crash in parser when input is empty", dispatched[0][2])
+        self.assertIn("munchkin_create_issue", dispatched[0][2])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -29,6 +29,8 @@ CLI_SUBCOMMANDS = (
     "approve",
     "reopen",
     "transfer",
+    "apply",
+    "kick",
     "hook",
     "mcp",
 )
@@ -78,6 +80,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_status = sub.add_parser("status")
     p_status.add_argument("--repo", default=".")
+    p_status.add_argument("--full", action="store_true")
 
     p_list = sub.add_parser("list")
     p_list.add_argument("--repo", default=".")
@@ -118,6 +121,16 @@ def main(argv: list[str] | None = None) -> int:
     p_xfer.add_argument("agent")
     p_xfer.add_argument("convo_id")
 
+    p_apply = sub.add_parser("apply")
+    p_apply.add_argument("--repo", default=".")
+    p_apply.add_argument("--payload", default=None)
+
+    p_kick = sub.add_parser("kick")
+    p_kick.add_argument("--repo", default=".")
+    p_kick.add_argument("--agent", required=True)
+    p_kick.add_argument("--convo", required=True)
+    p_kick.add_argument("--message", required=True)
+
     p_hook = sub.add_parser("hook")
     p_hook.add_argument("event")
 
@@ -149,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "clear":
             return _emit(store.clear_env(repo_root))
         if args.cmd == "status":
-            return _emit(store.status_summary(repo_root))
+            return _emit(store.status_summary(repo_root, full=bool(args.full)))
         if args.cmd == "list":
             recs = store.scan_issues(repo_root, agent=args.agent, convo_id=args.convo, bucket=args.bucket)
             return _emit({"ok": True, "issues": [r.summary_dict() for r in recs]})
@@ -184,6 +197,23 @@ def main(argv: list[str] | None = None) -> int:
             return _emit(store.reopen_issues(repo_root, ids))
         if args.cmd == "transfer":
             return _emit(store.transfer_issue(repo_root, args.issue_id, args.agent, args.convo_id))
+        if args.cmd == "apply":
+            raw_json = args.payload if args.payload is not None else sys.stdin.read()
+            payload = json.loads(raw_json) if (raw_json and raw_json.strip()) else {}
+            if not isinstance(payload, dict):
+                raise store.MunchkinError("apply payload must be a JSON object.")
+            res = store.apply_batch(repo_root, payload, transport.preflight_target, transport.dispatch_target)
+            return _emit(res, 0 if res.get("ok") else 1)
+        if args.cmd == "kick":
+            res = store.kick_message(
+                repo_root,
+                args.agent,
+                args.convo,
+                args.message,
+                transport.preflight_target,
+                transport.dispatch_target,
+            )
+            return _emit(res, 0 if res.get("ok") else 1)
     except store.MunchkinError as exc:
         return _emit({"ok": False, "error": str(exc)}, 1)
 

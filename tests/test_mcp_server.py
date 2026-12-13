@@ -83,6 +83,58 @@ class TestMCPServerSubprocess(unittest.TestCase):
         self.assertEqual(len(found["issues"]), 1)
         self.assertEqual(found["issues"][0]["id"], 0)
 
+        # Batch update_staging across two staged issues + drop_issue via MCP
+        c2_resp = rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "munchkin_create_issue",
+                    "arguments": {"title": "Umbrella", "issue_summary": "S2", "proposed_fix": "F2"},
+                },
+            }
+        )
+        self.assertTrue(json.loads(c2_resp["result"]["content"][0]["text"])["ok"])
+        store.stage_issues(self.repo, [0, 1], False, lambda *a: {"ok": True, "mode": "headless"}, lambda *a: {"ok": True})
+
+        batch_resp = rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "munchkin_update_staging",
+                    "arguments": {
+                        "updates": [
+                            {"issue_id": 0, "staging": "Fixed #0", "files_touched": ["a.py"]},
+                            {"issue_id": 1, "staging": "Updated #1", "files_touched": ["b.py"]},
+                        ]
+                    },
+                },
+            }
+        )
+        batch_data = json.loads(batch_resp["result"]["content"][0]["text"])
+        self.assertTrue(batch_data["ok"])
+        self.assertEqual(len(batch_data["issues"]), 2)
+        self.assertEqual(store.read_state(self.repo)["pending_updates"], {})
+
+        drop_resp = rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "munchkin_drop_issue",
+                    "arguments": {"issue_id": 1, "reason": "Split into subtasks"},
+                },
+            }
+        )
+        drop_data = json.loads(drop_resp["result"]["content"][0]["text"])
+        self.assertTrue(drop_data["ok"])
+        self.assertEqual(drop_data["dropped"][0]["id"], 1)
+        self.assertEqual([r.id for r in store.scan_issues(self.repo)], [0])
+
         proc.stdin.close()
         rc = proc.wait(timeout=5)
         proc.stdout.close()

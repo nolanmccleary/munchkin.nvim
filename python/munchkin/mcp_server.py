@@ -69,7 +69,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "munchkin_update_staging",
-        "description": "Update staging summary and files_touched on a staged issue, clearing its pending Stop obligation.",
+        "description": "Update staging summary and files_touched on one staged issue or a batch via updates=[...].",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -80,8 +80,24 @@ TOOLS: list[dict[str, Any]] = [
                     "items": {"type": "string"},
                     "description": "Repo-relative paths modified for this issue.",
                 },
+                "updates": {
+                    "type": "array",
+                    "description": "Optional batch list of {issue_id, staging, files_touched?} updates.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "issue_id": {"type": "integer"},
+                            "staging": {"type": "string"},
+                            "files_touched": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                        },
+                        "required": ["issue_id", "staging"],
+                    },
+                },
             },
-            "required": ["issue_id", "staging"],
+            "required": [],
         },
     },
     {
@@ -103,6 +119,18 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "issue_id": {"type": "integer"},
+            },
+            "required": ["issue_id"],
+        },
+    },
+    {
+        "name": "munchkin_drop_issue",
+        "description": "Request dropping/deleting an obsolete or superseded issue YAML (gated by user approval hook).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "issue_id": {"type": "integer"},
+                "reason": {"type": "string", "description": "Why the issue is being dropped or superseded."},
             },
             "required": ["issue_id"],
         },
@@ -230,6 +258,12 @@ def _call_tool(repo_root: Path, name: str, args: dict[str, Any]) -> dict[str, An
         }
 
     if name == "munchkin_update_staging":
+        updates = args.get("updates")
+        if isinstance(updates, list) and len(updates) > 0:
+            recs = store.update_staging_batch(repo_root, updates)
+            return {"ok": True, "issues": [r.summary_dict() for r in recs]}
+        if "issue_id" not in args or "staging" not in args:
+            raise store.MunchkinError("Provide issue_id + staging or a non-empty updates list.")
         rec = store.update_staging(
             repo_root,
             issue_id=int(args["issue_id"]),
@@ -249,6 +283,10 @@ def _call_tool(repo_root: Path, name: str, args: dict[str, Any]) -> dict[str, An
     if name == "munchkin_mark_fixed":
         rec = store.mark_fixed(repo_root, issue_id=int(args["issue_id"]))
         return {"ok": True, "issue": rec.summary_dict()}
+
+    if name == "munchkin_drop_issue":
+        res = store.drop_issues(repo_root, [int(args["issue_id"])])
+        return {"ok": True, "dropped": res["dropped"], "reason": str(args.get("reason") or "")}
 
     if name == "munchkin_ask_agent":
         issue_id = int(args["issue_id"])

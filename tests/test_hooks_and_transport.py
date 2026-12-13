@@ -375,6 +375,66 @@ class TestHooksAndTransport(unittest.TestCase):
         )
         self.assertEqual(res_ok["decision"], "allow")
 
+    def test_readonly_exclusion_commands_drop_gate_and_background_stop_exemption(self):
+        base = {"workspacePaths": [str(self.repo)], "conversationId": "c-swift", "cwd": str(self.repo)}
+
+        # 1. Read-only exclusion patterns mentioning .munchkin are allowed even when edit lock active
+        for cmd in (
+            "find . -not -path './.munchkin*'",
+            "find . -not -path './.munchkin*' 2>/dev/null",
+            "rg --glob '!.munchkin*' foo",
+            "find . -path './.munchkin' -prune -o -type f -print",
+        ):
+            res = hooks.handle_hook(
+                "PreToolUse",
+                {**base, "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}},
+            )
+            self.assertEqual(res["decision"], "allow", f"Expected allow for {cmd!r}, got {res}")
+
+        # Actual mutations or redirections to .munchkin still hard-denied
+        for bad_cmd in (
+            "find .munchkin -delete",
+            "find . -not -path './.munchkin*' > .munchkin/out.txt",
+            "echo x >> .munchkin/out.txt",
+        ):
+            res = hooks.handle_hook(
+                "PreToolUse",
+                {**base, "toolCall": {"name": "run_command", "args": {"CommandLine": bad_cmd}}},
+            )
+            self.assertEqual(res["decision"], "deny", f"Expected deny for {bad_cmd!r}, got {res}")
+
+        # 2. munchkin_drop_issue requires force_ask interactively and denies headlessly
+        drop_payload = {
+            **base,
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {"ServerName": "munchkin_munchkin", "ToolName": "munchkin_drop_issue", "Arguments": {"issue_id": 0}},
+            },
+        }
+        self.assertEqual(hooks.handle_hook("PreToolUse", drop_payload)["decision"], "force_ask")
+        with mock.patch.dict(os.environ, {"MUNCHKIN_HEADLESS": "1"}):
+            self.assertEqual(hooks.handle_hook("PreToolUse", drop_payload)["decision"], "deny")
+
+        # 3. Backgrounded run_command exempts immediate Stop turn, then enforces again after PreInvocation wakeup
+        rec = store.create_issue(self.repo, "agy", "c-swift", "Build fix", "S", "F")
+        store.stage_issues(self.repo, [rec.id], False, lambda *a: {"ok": True, "mode": "headless"}, lambda *a: {"ok": True})
+
+        hooks.handle_hook(
+            "PostToolUse",
+            {
+                **base,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "make test"}},
+                "output": "Tool is running as a background task with task id: abc/task-1",
+            },
+        )
+        stop_wait = hooks.handle_hook("Stop", base)
+        self.assertEqual(stop_wait["decision"], "allow")
+
+        # Next turn resumes after task notification -> Stop now requires update_staging
+        hooks.handle_hook("PreInvocation", {**base, "invocationNum": 2})
+        stop_enforce = hooks.handle_hook("Stop", base)
+        self.assertEqual(stop_enforce["decision"], "continue")
+
 
 if __name__ == "__main__":
     unittest.main()

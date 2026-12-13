@@ -43,6 +43,10 @@ for i = 1, 50 * SCALE do
     watch = (i % 2 == 0),
     auto_init = false,
     headless_skip_permissions = (i % 2 == 1),
+    color_pending = "#6366f1",
+    color_staged = "#14b8a6",
+    color_fixed = "#22c55e",
+    color_cursor = "#eab308",
     python_cmd = (i % 3 == 0) and "python3" or nil,
   })
   if not ok then

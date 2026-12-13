@@ -16,6 +16,8 @@ local LUA_MODULES = {
   "munchkin.commands",
   "munchkin.config",
   "munchkin.health",
+  "munchkin.issue",
+  "munchkin.windows",
 }
 
 local public_exports = {}
@@ -166,6 +168,7 @@ local DOMAIN_FILES = {
   "tests/nvim/test_cli.lua",
   "tests/nvim/test_commands.lua",
   "tests/nvim/test_board.lua",
+  "tests/nvim/test_issue.lua",
   "tests/nvim/test_watcher.lua",
   "tests/nvim/test_health.lua",
   "tests/nvim/test_contract.lua", -- Must run last so call witnesses observe all prior suites

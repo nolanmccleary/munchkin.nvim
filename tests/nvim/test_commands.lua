@@ -28,10 +28,17 @@ return function(T)
       vim.cmd("MunchkinStatus")
       h.assert_contains(msgs[#msgs].msg, "issues=1")
 
+      local orig_win = vim.api.nvim_get_current_win()
       vim.cmd("MunchkinIssues")
-      local qf = vim.fn.getqflist()
-      h.assert_eq(#qf, 1)
-      h.assert_contains(qf[1].text, "Fix buffer sync")
+      local lhs_win = vim.api.nvim_get_current_win()
+      local lhs_buf = vim.api.nvim_get_current_buf()
+      h.assert_true(lhs_win ~= orig_win, "MunchkinIssues should open LHS pane")
+      h.assert_eq(vim.bo[lhs_buf].filetype, "munchkin-issues")
+      h.assert_eq(vim.bo[vim.api.nvim_win_get_buf(orig_win)].filetype, "munchkin-detail")
+      local lhs_txt = table.concat(vim.api.nvim_buf_get_lines(lhs_buf, 0, -1, false), "\n")
+      h.assert_contains(lhs_txt, "Fix buffer sync")
+      require("munchkin.board").close()
+      vim.api.nvim_set_current_win(orig_win)
 
       -- Stage with async mocked agy pre-flight/dispatch via headless fallback check or cli.run_async patch
       local staged_done = false

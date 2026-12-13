@@ -84,6 +84,12 @@ class TestContractInterlocks(unittest.TestCase):
 
                 rc, res = _run_cli(["process", "--repo", str(repo), "-all"])
                 self.assertEqual(rc, 0)
+
+                rc, res = _run_cli([
+                    "kick", "--repo", str(repo), "--agent", "agy", "--convo", "c1",
+                    "--message", "Probe ad-hoc issue kick",
+                ])
+                self.assertEqual(rc, 0)
             finally:
                 transport.preflight_target = orig_pf
                 transport.dispatch_target = orig_dp
@@ -95,6 +101,9 @@ class TestContractInterlocks(unittest.TestCase):
             self.assertEqual(rc, 0)
 
             rc, res = _run_cli(["reopen", "--repo", str(repo), "0"])
+            self.assertEqual(rc, 0)
+
+            rc, res = _run_cli(["apply", "--repo", str(repo), "--payload", json.dumps({"drop": [0]})])
             self.assertEqual(rc, 0)
 
             # hook subcommand
@@ -122,7 +131,7 @@ class TestContractInterlocks(unittest.TestCase):
 
         probed = {
             "init", "pause", "resume", "clear", "status", "list", "create",
-            "stage", "process", "approve", "reopen", "transfer", "hook", "mcp",
+            "stage", "process", "approve", "reopen", "transfer", "apply", "kick", "hook", "mcp",
         }
         self.assertEqual(set(cli.CLI_SUBCOMMANDS), probed)
 

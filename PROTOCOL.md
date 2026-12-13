@@ -115,8 +115,9 @@ Every state transition has a single authoritative entry point.
 | **`:MunchkinApprove [-all \| <id...>]`** | Single entry point to close issues: sets `fixed: true` and moves `staged/` → `fixed/`. Accepts `-all` or one/more issue IDs (e.g., `:MunchkinApprove 1 2`). |
 | **`:MunchkinReopen <id...>`** | Reopens completed issues: sets `fixed: false` and moves `fixed/` → `staged/`. |
 | **`:MunchkinTransfer <id> <agent> <convo_prefix>`** | Explicitly reassigns an issue (resolving unique conversation ID prefixes): moves the YAML to `<agent>/<convo_id>/<current_bucket>/`, appends the previous `{agent, convo_id}` to `ownership_history`, and clears stale `pending_updates` on the previous owner. |
-| **`:MunchkinStatus` / `:MunchkinIssues`** | Displays current initialization state, counts, and live sessions, or populates Neovim's quickfix list with `.munchkin/` issue YAMLs. |
-| **`:MunchkinBoard` / `:MunchkinDiff [id]`** | Neovim review helpers: opens the interactive `:MunchkinBoard` dashboard or a working-tree `git diff` scratch buffer scoped to an issue's `files_touched`. |
+| **`:MunchkinStatus` / `:MunchkinIssues`** | Displays current initialization state, counts, and live sessions, or opens the two-pane interactive issue UI (single visible column across `Pending` / `Staged` / `Fixed` on LHS, rendered YAML card with `[ ] Stage`/`Approve`/`Re-stage`, `Comments`, `[ ] Drop` boxes on RHS, `<Space>` toggle, `<CR>` enter card, `c` batched submit). |
+| **`:MunchkinIssue`** | Opens an interactive floating composer listing known agent sessions from `.munchkin/.state.json` (`<Space>` radio select), validates a non-empty issue description, and kicks it on `<CR>` so the agent investigates and specs out the issue via `munchkin_create_issue`. |
+| **`:MunchkinBoard` / `:MunchkinDiff [id]`** | `:MunchkinBoard` aliases `:MunchkinIssues`; `:MunchkinDiff` opens a working-tree `git diff` scratch buffer scoped to an issue's `files_touched`. |
 
 ### Direct User Deletion (`rm`)
 - If the user deletes any YAML directly on disk (or via Neovim), filesystem reconciliation cleanly drops stale entries from `pending_updates`, `last_processed_comments_hash`, and active consult state in `.state.json`.
@@ -136,10 +137,10 @@ Configuration lives in `.agents/plugins/munchkin/hooks.json` (plus `.agents/plug
 | Hook | Behavior |
 | :--- | :--- |
 | **`SessionStart`** *(refreshed on `PreInvocation` / `Stop`)* | Records/refreshes `{ agent, convo_id, pid, terminal, window_id, cwd }` in `.state.json` (catching `/resume` or `/clear` session switches within the same window). Stamps a readable conversation handle via `ConversationService/UpdateConversation` (`annotations.title`) if no custom title is set. |
-| **`PreToolUse`** | • **If paused (repo-wide or this conversation):** immediate `"allow"` pass-through.<br>• **Always (while active):** hard `"deny"` any direct `edit_file`/`write_file` or mutating `run_command` targeting `.munchkin/` or `.agents/plugins/munchkin/`.<br>• **Gated MCP calls:** `"force_ask"` interactively (`"deny"` in headless runs) on `munchkin_mark_fixed` and `munchkin_ask_agent`.<br>• **When `staged/` is empty:** hard `"deny"` project `edit_file`/`write_file`; `"allow"` read-only `run_command`; `"ask"` on non-read-only `run_command`.<br>• **When `staged/` is non-empty:** project edits unlocked, with a cross-agent file-collision soft lock (`"ask"` interactively, `"deny"` headlessly) if another conversation's staged issue already lists that file in `files_touched`. |
-| **`PostToolUse`** | Captures file paths modified by `edit_file`/`write_file` to help populate/verify `files_touched`. |
-| **`PreInvocation`** | Checks `.state.json` consult inbox for the current `(agent, convo_id)` and injects queued async consult replies as `systemMessage` steps before the model runs. |
-| **`Stop`** | Blocks turn exit (`{"decision": "continue", ...}`, bounded by a retry cap via `continuationActive`) **only** when kicked `:MunchkinStage`/`:MunchkinProcess` issues for this `(agent, convo_id)` still have `pending_updates[id] == true` and are not awaiting an open async consult. Normal exploratory chat exits freely. |
+| **`PreToolUse`** | • **If paused (repo-wide or this conversation):** immediate `"allow"` pass-through.<br>• **Always (while active):** hard `"deny"` any direct `edit_file`/`write_file` or mutating `run_command` targeting `.munchkin/` or `.agents/plugins/munchkin/` (read-only exclusion patterns like `find . -not -path './.munchkin*'` and `2>/dev/null` are allowed).<br>• **Gated MCP calls:** `"force_ask"` interactively (`"deny"` in headless runs) on `munchkin_mark_fixed`, `munchkin_drop_issue`, and `munchkin_ask_agent`.<br>• **When `staged/` is empty:** hard `"deny"` project `edit_file`/`write_file`; `"allow"` read-only `run_command`; `"ask"` on non-read-only `run_command`.<br>• **When `staged/` is non-empty:** project edits unlocked, with a cross-agent file-collision soft lock (`"ask"` interactively, `"deny"` headlessly) if another conversation's staged issue already lists that file in `files_touched`. |
+| **`PostToolUse`** | Captures file paths modified by `edit_file`/`write_file` to help populate/verify `files_touched`, and marks active backgrounded commands/subagents so `Stop` lets the agent wait for completion notifications. |
+| **`PreInvocation`** | Clears completed turn background-task wait flags and injects queued async consult replies as `systemMessage` steps before the model runs. |
+| **`Stop`** | Blocks turn exit (`{"decision": "continue", ...}`, bounded by a retry cap via `continuationActive`) **only** when kicked `:MunchkinStage`/`:MunchkinProcess` issues for this `(agent, convo_id)` still have `pending_updates[id] == true` and are not awaiting an open async consult or background task. Normal exploratory chat exits freely. |
 
 ---
 
@@ -150,9 +151,10 @@ All agent reads/mutations of `.munchkin/` go through a local stdio MCP server co
 - `munchkin_create_issue`: Allocates the next global `id` from `.state.json` and writes `<id>-<slug>.yaml` into `.munchkin/<agent>/<convo_id>/issues/` (with optional `assignee`).
 - `munchkin_list_issues` / `munchkin_search_issues`: Scans `.munchkin/` directly and returns compact matching metadata (replaces `issues.json`).
 - `munchkin_get_issue`: Reads the full YAML (and consult transcript if present) for a given `id`.
-- `munchkin_update_staging`: Updates `staging`, `files_touched`, and clears `pending_updates[id]`.
+- `munchkin_update_staging`: Updates `staging`, `files_touched`, and clears `pending_updates[id]` (supports single `{issue_id, staging, files_touched?}` or batch `{"updates": [...]}`).
 - `munchkin_sync_comments`: Syncs terminal-side feedback into `staging_comments` **and** updates `last_processed_comments_hash` so `:MunchkinProcess -all` will not wastefully re-kick unchanged comments.
 - `munchkin_mark_fixed`: Requests user approval (`force_ask` in `PreToolUse`) to move a staged issue to `fixed/`.
+- `munchkin_drop_issue`: Requests user approval (`force_ask` in `PreToolUse`) to delete an obsolete or superseded issue YAML and reconcile `.state.json`.
 - `munchkin_ask_agent`: Gated by `force_ask`; dispatches an asynchronous consultation to `(target_agent, target_convo_id)` via `consults/<id>.convo.txt`.
 - `munchkin_reply_consult`: Appends a reply to `consults/<id>.convo.txt` and dispatches/queues delivery back to the requesting agent.
 

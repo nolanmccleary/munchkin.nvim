@@ -15,9 +15,10 @@ See [PROTOCOL.md](PROTOCOL.md) for the complete specification and [AGENTS.md](AG
 - `:MunchkinPause [convo_prefix]` / `:MunchkinResume [convo_prefix]` — Pause/resume hook enforcement repo-wide or for one conversation.
 - `:MunchkinClear[!]` — Destroy Munchkin state and plugin bundle cleanly (without deleting user `AGENTS.md` or user hooks).
 - `:MunchkinStatus` — Show environment state, live sessions, and issue counts.
-- `:MunchkinIssues` — Populate quickfix list with `.munchkin/` issue YAMLs.
-- `:MunchkinBoard` — Open the interactive Munchkin dashboard buffer (`<CR>`, `s`, `p`, `a`, `r`, `d`, `t`, `P`, `R`, `q`).
-- `:MunchkinDiff [id]` — Open a working-tree `git diff` scratch buffer scoped to an issue's `files_touched`.
+- `:MunchkinIssue` — Open the interactive floating issue composer (select a known agent session with `<Space>`, write a description, and press `<CR>` to kick it to the agent to investigate and spec via `munchkin_create_issue`).
+- `:MunchkinIssues [pending|staged|fixed]` — Open the two-pane interactive issue UI (LHS column switcher `<Left>`/`<Right>`, RHS rendered card with circular `[ ] Stage`/`Approve`/`Re-stage`, `Comments`, and `[ ] Drop` boxes, `<Space>` toggle, `<CR>` enter card, `c` batched submit).
+- `:MunchkinBoard` — Alias for `:MunchkinIssues`.
+- `:MunchkinDiff [id]` — Open a working-tree `git diff` scratch buffer on the RHS scoped to an issue's `files_touched`.
 
 Use `require("munchkin").statusline()` in your statusline/winbar for a zero-subprocess live indicator.
 
@@ -31,13 +32,17 @@ require("munchkin").setup({
   auto_init = false,
   watch = true,
   headless_skip_permissions = false, -- Pass --dangerously-skip-permissions on headless agy runs (hooks still enforce locks)
+  color_pending = "#6366f1",         -- Indigo highlight for pending column entries
+  color_staged = "#14b8a6",          -- Teal highlight for staged column entries
+  color_fixed = "#22c55e",           -- Green highlight for fixed column entries
+  color_cursor = "#eab308",          -- Yellow highlight for selected cursor row
 })
 ```
 
 ## MCP Tools & Lifecycle Hooks
 
 MCP tools exposed via `.agents/plugins/munchkin/mcp_config.json`:
-- `munchkin_create_issue`, `munchkin_list_issues`, `munchkin_search_issues`, `munchkin_get_issue`, `munchkin_update_staging`, `munchkin_sync_comments`, `munchkin_mark_fixed`, `munchkin_ask_agent`, `munchkin_reply_consult`.
+- `munchkin_create_issue`, `munchkin_list_issues`, `munchkin_search_issues`, `munchkin_get_issue`, `munchkin_update_staging`, `munchkin_sync_comments`, `munchkin_mark_fixed`, `munchkin_drop_issue`, `munchkin_ask_agent`, `munchkin_reply_consult`.
 
 Hook events enforced via `.agents/plugins/munchkin/hooks.json`:
 - `SessionStart`, `PreToolUse`, `PostToolUse`, `PreInvocation`, `Stop`.

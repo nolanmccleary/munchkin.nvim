@@ -90,6 +90,12 @@ class TestContractInterlocks(unittest.TestCase):
                     "--message", "Probe ad-hoc issue kick",
                 ])
                 self.assertEqual(rc, 0)
+
+                rc, res = _run_cli([
+                    "chat", "--repo", str(repo), "--id", "0",
+                    "--message", "Probe issue convo message",
+                ])
+                self.assertEqual(rc, 0)
             finally:
                 transport.preflight_target = orig_pf
                 transport.dispatch_target = orig_dp
@@ -126,12 +132,16 @@ class TestContractInterlocks(unittest.TestCase):
             finally:
                 sys.stdin = old_stdin
 
+            rc, res = _run_cli(["restart", "--repo", str(repo)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(res["mode"], "reload")
+
             rc, res = _run_cli(["clear", "--repo", str(repo)])
             self.assertEqual(rc, 0)
 
         probed = {
-            "init", "pause", "resume", "clear", "status", "list", "create",
-            "stage", "process", "approve", "reopen", "transfer", "apply", "kick", "hook", "mcp",
+            "init", "restart", "pause", "resume", "clear", "status", "list", "create",
+            "stage", "process", "approve", "reopen", "transfer", "apply", "kick", "chat", "hook", "mcp",
         }
         self.assertEqual(set(cli.CLI_SUBCOMMANDS), probed)
 

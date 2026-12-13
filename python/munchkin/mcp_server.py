@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
+import select
+import signal
 import sys
 from pathlib import Path
 from typing import Any
@@ -22,6 +25,7 @@ TOOLS: list[dict[str, Any]] = [
                 "title": {"type": "string", "description": "Short issue title (e.g. 'Fix data leaks')."},
                 "issue_summary": {"type": "string", "description": "Concise summary of the issue."},
                 "proposed_fix": {"type": "string", "description": "Concise summary of the proposed fix."},
+                "user_message": {"type": "string", "description": "The user's message or request that prompted creating this issue (recorded as the first convo history entry)."},
                 "agent": {"type": "string", "description": "Origin agent name (defaults to 'agy')."},
                 "convo_id": {"type": "string", "description": "Origin conversation ID (defaults to active session)."},
                 "assignee_agent": {"type": "string", "description": "Optional target agent to assign to."},
@@ -167,6 +171,21 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["issue_id", "reply_to_agent", "reply_to_convo_id", "answer"],
         },
     },
+    {
+        "name": "munchkin_log_reply",
+        "description": "Log a concise agent reply (and optional terminal-side user message) into consults/<id>.convo.txt and clear pending reply status.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "issue_id": {"type": "integer"},
+                "message": {"type": "string", "description": "Concise summary of the agent's reply regarding this issue."},
+                "user_message": {"type": "string", "description": "Optional terminal-side user prompt/feedback about this issue."},
+                "agent": {"type": "string"},
+                "convo_id": {"type": "string"},
+            },
+            "required": ["issue_id", "message"],
+        },
+    },
 ]
 
 
@@ -221,6 +240,7 @@ def _call_tool(repo_root: Path, name: str, args: dict[str, Any]) -> dict[str, An
             issue_summary=str(args["issue_summary"]),
             proposed_fix=str(args["proposed_fix"]),
             assignee=assignee,
+            user_message=args.get("user_message"),
         )
         return {"ok": True, "issue": rec.summary_dict()}
 
@@ -322,6 +342,18 @@ def _call_tool(repo_root: Path, name: str, args: dict[str, Any]) -> dict[str, An
             dispatch_fn=transport.dispatch_target,
         )
 
+    if name == "munchkin_log_reply":
+        issue_id = int(args["issue_id"])
+        agent, convo_id = _resolve_caller(repo_root, args, issue_id=issue_id)
+        return store.log_reply(
+            repo_root,
+            issue_id=issue_id,
+            agent=agent,
+            convo_id=convo_id,
+            message=str(args["message"]),
+            user_message=args.get("user_message"),
+        )
+
     raise store.MunchkinError(f"Unknown tool: {name}")
 
 
@@ -341,7 +373,7 @@ def handle_rpc_message(repo_root: Path, msg: dict[str, Any]) -> dict[str, Any] |
             "id": msg_id,
             "result": {
                 "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {"tools": {}},
+                "capabilities": {"tools": {"listChanged": True}},
                 "serverInfo": {"name": "munchkin", "version": "0.1.0"},
             },
         }
@@ -388,19 +420,155 @@ def handle_rpc_message(repo_root: Path, msg: dict[str, Any]) -> dict[str, Any] |
     }
 
 
+_RELOAD_ORDER = (
+    "munchkin.yaml_io",
+    "munchkin.plugin_gen",
+    "munchkin.store",
+    "munchkin.transport",
+    "munchkin.hooks",
+    "munchkin.mcp_server",
+)
+
+
+def _reload_munchkin_modules():
+    """Reload Munchkin Python modules in dependency order without dropping stdio."""
+    importlib.invalidate_caches()
+    for mod_name in _RELOAD_ORDER:
+        mod = sys.modules.get(mod_name)
+        if mod is not None:
+            importlib.reload(mod)
+    return sys.modules[__name__]
+
+
 def serve_stdio(repo_root: Path) -> int:
-    """Run newline-delimited JSON-RPC 2.0 loop over stdin/stdout."""
-    for raw_line in sys.stdin:
+    """Run newline-delimited JSON-RPC 2.0 loop over stdin/stdout with hot-reload."""
+    active_mod = sys.modules[__name__]
+    pid = os.getpid()
+
+    def _store_mod():
+        return sys.modules.get("munchkin.store", store)
+
+    registered = False
+    reload_flag = [False]
+    last_seq = 0
+    last_mtime_ns: int | None = None
+    sp = _store_mod().state_path(repo_root)
+    if _store_mod().is_initialized(repo_root):
+        try:
+            _store_mod().register_mcp_pid(repo_root, pid)
+            registered = True
+        except Exception:
+            pass
+        try:
+            last_mtime_ns = sp.stat().st_mtime_ns
+            last_seq = int(_store_mod().read_state(repo_root).get("mcp_reload_seq", 0))
+        except Exception:
+            pass
+
+    sigusr1 = getattr(signal, "SIGUSR1", None)
+    prev_handler = None
+    if sigusr1 is not None:
+        try:
+            prev_handler = signal.signal(sigusr1, lambda _signum, _frame: reload_flag.__setitem__(0, True))
+        except Exception:
+            prev_handler = None
+
+    def _maybe_reload() -> None:
+        nonlocal active_mod, registered, last_seq, last_mtime_ns
+        st_mod = _store_mod()
+        if not registered and sp.is_file():
+            try:
+                st_mod.register_mcp_pid(repo_root, pid)
+                registered = True
+                last_mtime_ns = sp.stat().st_mtime_ns
+                last_seq = int(st_mod.read_state(repo_root).get("mcp_reload_seq", 0))
+            except Exception:
+                pass
+        triggered = reload_flag[0]
+        reload_flag[0] = False
+        cur_seq = last_seq
+        if sp.is_file():
+            try:
+                cur_mtime = sp.stat().st_mtime_ns
+                if triggered or cur_mtime != last_mtime_ns:
+                    last_mtime_ns = cur_mtime
+                    cur_seq = int(st_mod.read_state(repo_root).get("mcp_reload_seq", 0))
+                    if cur_seq > last_seq:
+                        triggered = True
+            except Exception:
+                pass
+        if not triggered:
+            return
+        last_seq = max(last_seq, cur_seq)
+        try:
+            active_mod = active_mod._reload_munchkin_modules()
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}) + "\n")
+            sys.stdout.flush()
+        except Exception as exc:
+            sys.stderr.write(f"munchkin mcp: reload failed: {exc}\n")
+
+    def _dispatch_line(raw_line: str) -> None:
         line = raw_line.strip()
         if not line:
-            continue
+            return
         try:
             msg = json.loads(line)
         except json.JSONDecodeError as exc:
             sys.stderr.write(f"munchkin mcp: invalid JSON: {exc}\n")
-            continue
-        resp = handle_rpc_message(repo_root, msg)
+            return
+        _maybe_reload()
+        resp = active_mod.handle_rpc_message(repo_root, msg)
         if resp is not None:
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()
+
+    try:
+        try:
+            fd = sys.stdin.fileno()
+        except Exception:
+            fd = None
+
+        if fd is None:
+            for raw_line in sys.stdin:
+                _dispatch_line(raw_line)
+        else:
+            buf = bytearray()
+            while True:
+                _maybe_reload()
+                while b"\n" in buf:
+                    line_bytes, _, rest = buf.partition(b"\n")
+                    buf = bytearray(rest)
+                    _dispatch_line(line_bytes.decode("utf-8", errors="replace"))
+                    _maybe_reload()
+                try:
+                    ready, _, _ = select.select([fd], [], [], 0.25)
+                except InterruptedError:
+                    _maybe_reload()
+                    continue
+                except (OSError, ValueError):
+                    break
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(fd, 65536)
+                except InterruptedError:
+                    _maybe_reload()
+                    continue
+                except OSError:
+                    break
+                if chunk == b"":
+                    if buf.strip():
+                        _dispatch_line(buf.decode("utf-8", errors="replace"))
+                    break
+                buf.extend(chunk)
+    finally:
+        if sigusr1 is not None and prev_handler is not None:
+            try:
+                signal.signal(sigusr1, prev_handler)
+            except Exception:
+                pass
+        try:
+            _store_mod().unregister_mcp_pid(repo_root, pid)
+        except Exception:
+            pass
     return 0

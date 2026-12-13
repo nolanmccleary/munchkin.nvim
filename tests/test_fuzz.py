@@ -34,6 +34,7 @@ FUZZED_MCP_TOOLS = (
     "munchkin_drop_issue",
     "munchkin_ask_agent",
     "munchkin_reply_consult",
+    "munchkin_log_reply",
 )
 
 FUZZED_HOOK_EVENTS = (
@@ -186,6 +187,7 @@ class TestFuzz(unittest.TestCase):
                         "munchkin_drop_issue": {"issue_id": iid, "reason": "superseded"},
                         "munchkin_ask_agent": {"issue_id": iid, "target_agent": "agy", "target_convo_id": "c-other", "question": "q?", "caller_convo_id": "c-fuzz"},
                         "munchkin_reply_consult": {"issue_id": iid, "reply_to_agent": "agy", "reply_to_convo_id": "c-fuzz", "answer": "a!", "responder_convo_id": "c-other"},
+                        "munchkin_log_reply": {"issue_id": iid, "message": f"reply {i}", "user_message": "terminal question" if i % 2 == 0 else None},
                     }
                     # Keep consults within round cap and avoid deleting main seeded issue
                     if tname in {"munchkin_ask_agent", "munchkin_drop_issue"}:

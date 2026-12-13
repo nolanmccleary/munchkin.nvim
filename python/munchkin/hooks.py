@@ -379,6 +379,10 @@ def _handle_munchkin_mcp_pretool(
                 parsed_args["responder_agent"] = "agy"
                 if not parsed_args.get("responder_convo_id") or str(parsed_args.get("responder_convo_id")) not in known_sessions:
                     parsed_args["responder_convo_id"] = eff_convo
+            elif mcp_tool == "munchkin_log_reply":
+                parsed_args["agent"] = "agy"
+                if not parsed_args.get("convo_id") or str(parsed_args.get("convo_id")) not in known_sessions:
+                    parsed_args["convo_id"] = eff_convo
             overwrite = {
                 "Arguments": parsed_args if isinstance(raw_args, dict) else json.dumps(parsed_args)
             }
@@ -618,7 +622,9 @@ def handle_hook(event_name: str, payload: dict[str, Any]) -> dict[str, Any]:
             return {"decision": "allow"}
 
         staged = store.scan_issues(repo_root, agent="agy", convo_id=convo_id, bucket="staged")
+        all_owned = store.scan_issues(repo_root, agent="agy", convo_id=convo_id)
         pending_map = st.get("pending_updates", {})
+        reply_map = st.get("pending_replies", {})
         awaits = set(st.get("consults", {}).get("open_awaits", {}).get(sk, []))
 
         missing = [
@@ -626,7 +632,12 @@ def handle_hook(event_name: str, payload: dict[str, Any]) -> dict[str, Any]:
             for r in staged
             if pending_map.get(str(r.id)) and str(r.id) not in awaits
         ]
-        if not missing:
+        missing_replies = [
+            r.id
+            for r in all_owned
+            if reply_map.get(str(r.id)) and str(r.id) not in awaits
+        ]
+        if not missing and not missing_replies:
             return {"decision": "allow"}
 
         retries = int(st.get("stop_retries", {}).get(sk, 0))
@@ -639,13 +650,16 @@ def handle_hook(event_name: str, payload: dict[str, Any]) -> dict[str, Any]:
             sr = locked.setdefault("stop_retries", {})
             sr[sk] = retries + 1
 
-        id_list = ", ".join(f"#{i}" for i in missing)
+        prompts: list[str] = []
+        if missing:
+            id_list = ", ".join(f"#{i}" for i in missing)
+            prompts.append(f"update staging summary via munchkin_update_staging for issue(s) {id_list}")
+        if missing_replies:
+            r_list = ", ".join(f"#{i}" for i in missing_replies)
+            prompts.append(f"log your reply via munchkin_log_reply for issue(s) {r_list}")
         return {
             "decision": "continue",
-            "reason": (
-                f"Munchkin: update staging summary via munchkin_update_staging for issue(s) {id_list} "
-                "before ending your turn."
-            ),
+            "reason": "Munchkin: " + " and ".join(prompts) + " before ending your turn.",
         }
 
     return {}

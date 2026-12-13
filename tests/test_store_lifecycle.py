@@ -383,6 +383,123 @@ class TestStoreLifecycle(unittest.TestCase):
         self.assertIn("Investigate crash in parser when input is empty", dispatched[0][2])
         self.assertIn("munchkin_create_issue", dispatched[0][2])
 
+    def test_unified_issue_convo_history_and_chat(self):
+        # Issue raised from :MunchkinIssue (kick_message) auto-attaches Entry #1 = user, Entry #2 = agent spec
+        store.register_session(self.repo, "agy", "c-hist", terminal="tmux", window_id="%1")
+        ok_pf = lambda *a: {"ok": True, "mode": "headless"}
+        ok_dp = lambda *a: {"ok": True, "mode": "headless"}
+        store.kick_message(self.repo, "agy", "c-hist", "App leaks handles on parse error", ok_pf, ok_dp)
+        rec = store.create_issue(self.repo, "agy", "c-hist", "Parse leak", "Buffer leaks", "Close handle")
+        h0 = store.read_history(self.repo, rec.id)
+        self.assertEqual(len(h0), 2)
+        self.assertEqual(h0[0]["role"], "user")
+        self.assertIn("App leaks handles on parse error", h0[0]["body"])
+        self.assertEqual(h0[1]["role"], "agent")
+        self.assertIn("Parse leak", h0[1]["body"])
+
+        # Explicit user_message on terminal-raised create_issue also records Entry #1 = user, Entry #2 = agent
+        rec_term = store.create_issue(
+            self.repo, "agy", "c-hist", "Slow query", "Full scan", "Add index",
+            user_message="Why is /users slow?",
+        )
+        ht = store.read_history(self.repo, rec_term.id)
+        self.assertEqual(len(ht), 2)
+        self.assertEqual(ht[0]["role"], "user")
+        self.assertEqual(ht[0]["body"], "Why is /users slow?")
+        self.assertEqual(ht[1]["role"], "agent")
+        store.drop_issues(self.repo, [rec_term.id])
+
+        # Stage + comment via batch adds user comment entry
+        store.apply_batch(self.repo, {"stage": [{"id": rec.id, "comment": "Focus on edge case"}]}, ok_pf, ok_dp)
+        # Update staging adds agent entry
+        store.update_staging(self.repo, rec.id, "Added finally block", ["src/pool.py"])
+        # Terminal sync_comments adds user entry
+        store.sync_comments(self.repo, rec.id, "Check windows too")
+
+        # Multi-turn chat_issue -> log_reply preserves every earlier turn on disk
+        dispatched = []
+        chat_res = store.chat_issue(
+            self.repo,
+            rec.id,
+            "Why not use a context manager?",
+            ok_pf,
+            lambda r, a, c, prompt, pf, recs: dispatched.append(prompt) or {"ok": True, "mode": "headless"},
+        )
+        self.assertTrue(chat_res["ok"])
+        self.assertEqual(len(dispatched), 1)
+        self.assertIn("Issue #0", dispatched[0])
+        self.assertIn("Why not use a context manager?", dispatched[0])
+        self.assertIn("munchkin_log_reply", dispatched[0])
+        self.assertTrue(store.read_state(self.repo)["pending_replies"].get("0"))
+
+        rep = store.log_reply(
+            self.repo,
+            rec.id,
+            "agy",
+            "c-hist",
+            "Good point, switching to contextlib.closing.",
+            user_message="Terminal follow-up note",
+        )
+        self.assertTrue(rep["ok"])
+        self.assertNotIn("0", store.read_state(self.repo)["pending_replies"])
+
+        # Turn 2: subsequent user chat & agent reply must preserve Turn 1 user message + earlier entries
+        store.chat_issue(self.repo, rec.id, "Did you update callers too?", ok_pf, ok_dp)
+        store.log_reply(self.repo, rec.id, "agy", "c-hist", "Yes, updated all 3 callers.")
+
+        full = store.status_summary(self.repo, full=True)
+        hist = full["issues"][0]["history"]
+        bodies = "\n".join(e["body"] for e in hist)
+        self.assertIn("App leaks handles on parse error", bodies)
+        self.assertIn("Focus on edge case", bodies)
+        self.assertIn("Added finally block", bodies)
+        self.assertIn("Check windows too", bodies)
+        self.assertIn("Why not use a context manager?", bodies)
+        self.assertIn("Terminal follow-up note", bodies)
+        self.assertIn("contextlib.closing", bodies)
+        self.assertIn("Did you update callers too?", bodies)
+        self.assertIn("Yes, updated all 3 callers.", bodies)
+
+        # Dropping issue deletes its consult/convo history file
+        self.assertTrue(store.consult_path(self.repo, rec.id).is_file())
+        store.drop_issues(self.repo, [rec.id])
+        self.assertFalse(store.consult_path(self.repo, rec.id).exists())
+
+    def test_chat_issue_rollback_on_dispatch_failure(self):
+        store.register_session(self.repo, "agy", "c-rb", terminal="tmux", window_id="%1")
+        rec = store.create_issue(self.repo, "agy", "c-rb", "Rollback check", "S", "F")
+        ok_pf = lambda *a: {"ok": True, "mode": "headless"}
+        before_hist = store.read_history(self.repo, rec.id)
+        self.assertEqual(len(before_hist), 1)
+
+        # Dispatch failure rolls back user entry and pending_replies cleanly
+        res_fail = store.chat_issue(
+            self.repo,
+            rec.id,
+            "Should roll back if kick fails",
+            ok_pf,
+            lambda *a: {"ok": False, "error": "agy exited 1"},
+        )
+        self.assertFalse(res_fail["ok"])
+        self.assertTrue(res_fail["rolled_back"])
+        after_fail_hist = store.read_history(self.repo, rec.id)
+        self.assertEqual(len(after_fail_hist), 1)
+        self.assertNotIn("0", store.read_state(self.repo)["pending_replies"])
+
+        # Retry succeeding leaves exactly one user entry (no duplicates)
+        res_ok = store.chat_issue(
+            self.repo,
+            rec.id,
+            "Should roll back if kick fails",
+            ok_pf,
+            lambda *a: {"ok": True, "mode": "headless"},
+        )
+        self.assertTrue(res_ok["ok"])
+        after_ok_hist = store.read_history(self.repo, rec.id)
+        self.assertEqual(len(after_ok_hist), 2)
+        self.assertEqual(after_ok_hist[1]["body"], "Should roll back if kick fails")
+        self.assertTrue(store.read_state(self.repo)["pending_replies"].get("0"))
+
 
 if __name__ == "__main__":
     unittest.main()

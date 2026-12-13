@@ -28,7 +28,7 @@ This repository uses **Munchkin** to coordinate issue tracking, staged fixes, an
 1. **Never edit `.munchkin/` or `.agents/plugins/munchkin/` directly.**
    - All reads/writes to issues, staging summaries, comments, and cross-agent consults **must** go through `munchkin_*` MCP tools.
    - In Antigravity (`agy`), invoke these immediately via `call_mcp_tool` with `ServerName: "munchkin_munchkin"`, `ToolName: "<tool>"`, and `Arguments: {...}` (do **not** spend steps reading `~/.gemini` docs or plugin files):
-     - `munchkin_create_issue`: `{"title", "issue_summary", "proposed_fix", optional "assignee_agent", optional "assignee_convo_id"}`
+     - `munchkin_create_issue`: `{"title", "issue_summary", "proposed_fix", optional "user_message", optional "assignee_agent", optional "assignee_convo_id"}`
      - `munchkin_list_issues`: `{optional "agent", optional "convo_id", optional "bucket"}`
      - `munchkin_search_issues`: `{"query", optional "agent", optional "convo_id", optional "bucket"}`
      - `munchkin_get_issue`: `{"issue_id"}`
@@ -38,14 +38,16 @@ This repository uses **Munchkin** to coordinate issue tracking, staged fixes, an
      - `munchkin_drop_issue`: `{"issue_id", optional "reason"}` (requires user confirmation to delete obsolete/superseded issues)
      - `munchkin_ask_agent`: `{"issue_id", "target_agent", "target_convo_id", "question"}` (requires user confirmation)
      - `munchkin_reply_consult`: `{"issue_id", "reply_to_agent", "reply_to_convo_id", "answer"}`
+     - `munchkin_log_reply`: `{"issue_id", "message", optional "user_message"}` (log a concise response or terminal discussion into the issue's convo history)
 2. **Propose before editing project code:**
    - During normal conversation, project file edits are blocked while your `<agent>/<convo_id>/staged/` bucket is empty.
-   - After diagnosing an issue with the user, create an issue YAML with `munchkin_create_issue` (`title`, `issue_summary`, `proposed_fix`, and optional `assignee`). Keep summaries concise so they double as your chat summary without wasting tokens.
+   - After diagnosing an issue with the user, create an issue YAML with `munchkin_create_issue` (`title`, `issue_summary`, `proposed_fix`, `user_message` = the user's message that raised/motivated the issue, and optional `assignee`). Keep summaries concise so they double as your chat summary without wasting tokens.
 3. **Working staged issues (`:MunchkinStage` / `:MunchkinProcess`):**
    - When kicked with issue IDs, implement the fix in project files and update each issue's `staging` summary and `files_touched` via `munchkin_update_staging` before ending your turn.
    - If the user provides review feedback directly in the terminal instead of editing `staging_comments`, sync it via `munchkin_sync_comments`.
    - Never move an issue to `fixed/` without explicit user approval (`munchkin_mark_fixed` requires user confirmation, or the user runs `:MunchkinApprove`).
-4. **Cross-agent lookup & consultation:**
+4. **Per-issue conversation history & cross-agent lookup:**
+   - When kicked with a user message from an issue's Convo History pane, log your concise reply via `munchkin_log_reply`. When discussing an issue directly in the terminal, always pass BOTH `user_message` (what the user asked/said) and `message` (your reply) to `munchkin_log_reply` so the thread captures both sides.
    - Use `munchkin_search_issues` and `munchkin_get_issue` to inspect issues owned by other agents/conversations.
    - If you need clarification from another agent's conversation, call `munchkin_ask_agent` (asynchronous via `.munchkin/consults/<id>.convo.txt`). When asked a consult question, answer via `munchkin_reply_consult`.
 """

@@ -8,7 +8,7 @@ return function(T)
   local function feed_key(seq, flags, fire_cursor_moved)
     local keys = vim.api.nvim_replace_termcodes(seq, true, false, true)
     vim.api.nvim_feedkeys(keys, flags or "nx", false)
-    if fire_cursor_moved ~= false and (seq == "j" or seq == "k") then
+    if fire_cursor_moved ~= false and (seq == "j" or seq == "k" or seq == "gg" or seq == "G") then
       vim.api.nvim_exec_autocmds("CursorMoved", { buffer = vim.api.nvim_get_current_buf() })
     end
   end
@@ -203,6 +203,67 @@ store.approve_issues(Path(%q), [3], False)
       feed_key("j")
       h.assert_eq(vim.api.nvim_win_get_cursor(recovered_rhs_win)[1], c_row, "Down from Zone 1 enters Comments Zone 2")
       h.assert_true(vim.bo[rhs_buf].modifiable)
+      h.assert_false(vim.b[rhs_buf].autopairs_enabled)
+      h.assert_false(vim.b[rhs_buf].completion)
+
+      -- Simulate nvim-cmp / nvim-autopairs overwriting <CR> on InsertEnter unless disabled
+      local hijack_grp = vim.api.nvim_create_augroup("TestPluginHijackBoard", { clear = true })
+      vim.api.nvim_create_autocmd("InsertEnter", {
+        group = hijack_grp,
+        buffer = rhs_buf,
+        callback = function()
+          if vim.b[rhs_buf].autopairs_enabled ~= false then
+            vim.keymap.set("i", "<CR>", function() return "\r" end, { buffer = rhs_buf, expr = true })
+          end
+        end,
+      })
+
+      -- <C-j> inserts a newline inside Issue Card Comments; direct Insert-mode <CR> kicks ONLY this issue
+      feed_key("iCard line 1<C-j>Card line 2<Esc>", "mtx", false)
+      local card_comment_txt = table.concat(vim.api.nvim_buf_get_lines(rhs_buf, 0, -1, false), "\n")
+      h.assert_contains(card_comment_txt, "Card line 1\nCard line 2")
+      board.set_comment(1, "")
+      h.assert_eq(vim.api.nvim_win_get_cursor(recovered_rhs_win)[1], c_row)
+
+      local empty_card_msgs = h.capture_notify()
+      feed_key("<CR>", "mx")
+      h.assert_contains(empty_card_msgs[#empty_card_msgs].msg, "Comment must not be empty")
+
+      local card_kicked = nil
+      h.patch(cli, "run_async", function(args, cb)
+        card_kicked = args
+        local msg_arg = nil
+        for _, a in ipairs(args) do
+          if a:sub(1, 10) == "--message=" then
+            msg_arg = a:sub(11)
+          end
+        end
+        local py = string.format([[
+import json, sys; sys.path.insert(0, %q)
+from pathlib import Path
+from munchkin import store
+res = store.chat_issue(Path(%q), 1, %q, lambda *a: {"ok": True, "mode": "headless"}, lambda *a: {"ok": True, "mode": "headless"})
+print(json.dumps(res))
+]], cli.plugin_root() .. "/python", repo, msg_arg or "")
+        local out = vim.system({ "python3", "-c", py }, { text = true }):wait()
+        cb(out.code == 0, vim.json.decode(out.stdout))
+      end)
+      feed_key("iQuick card comment<CR>", "mtx", false)
+      h.wait_for(1000, function() return card_kicked ~= nil end, "Card Insert-mode <CR> did not dispatch")
+      pcall(vim.api.nvim_del_augroup_by_id, hijack_grp)
+      h.assert_eq(vim.api.nvim_get_mode().mode, "n", "Card Insert-mode <CR> must exit Insert mode cleanly")
+      h.assert_true(card_kicked ~= nil)
+      h.assert_eq(card_kicked[1], "chat")
+      h.assert_eq(card_kicked[5], "1")
+      h.assert_eq(card_kicked[6], "--message=Quick card comment")
+      h.assert_eq(vim.api.nvim_win_get_cursor(recovered_rhs_win)[1], c_row)
+
+      -- Pressing `i` from read-only Zone 1 (`[ ] Stage`) jumps into Comments Zone 2 without E21
+      feed_key("k") -- Zone 2 -> Zone 1
+      h.assert_false(vim.bo[rhs_buf].modifiable)
+      feed_key("ijumped<Esc>", "mtx", false)
+      h.assert_contains(table.concat(vim.api.nvim_buf_get_lines(rhs_buf, 0, -1, false), "\n"), "jumped")
+      board.set_comment(1, "")
 
       -- Adversarial RHS guard 1: mutating random immutable lines / deleting borders self-heals immediately
       vim.api.nvim_buf_set_lines(rhs_buf, 0, 2, false, { "CORRUPTED", "HACKED" })
@@ -225,22 +286,166 @@ store.approve_issues(Path(%q), [3], False)
       feed_key("j")
       h.assert_eq(vim.api.nvim_win_get_cursor(recovered_rhs_win)[1], d_row, "Down from Zone 2 enters Drop Zone 3")
 
-      -- Queue #0 (Stage + comment via LHS <Space>), #1 (Drop + comment that must be ignored)
+      -- Queue #0 via LHS <Space> 2-item dropdown, inspect Convo History & chat, and drop #1
       vim.api.nvim_set_current_win(lhs_win)
       h.assert_true(vim.api.nvim_win_get_cursor(lhs_win)[1] >= 4)
       feed_key("k") -- back to row 1 (#0)
       feed_key("<Space>", "mx")
-      h.assert_eq(vim.api.nvim_get_current_win(), lhs_win, "Space on LHS must keep focus on LHS")
+      h.assert_eq(vim.api.nvim_get_current_win(), lhs_win, "Space on LHS must open dropdown without leaving LHS")
+      local lhs_dropdown = table.concat(vim.api.nvim_buf_get_lines(lhs_buf, 0, -1, false), "\n")
+      h.assert_contains(lhs_dropdown, "├─ [ ] Stage")
+      h.assert_contains(lhs_dropdown, "└─ Convo history")
+
+      -- Dropdown item 1: <CR> toggles [x] Stage
+      feed_key("j")
+      feed_key("<CR>", "mx")
+      h.assert_eq(vim.api.nvim_get_current_win(), lhs_win)
       local lhs_after_space = table.concat(vim.api.nvim_buf_get_lines(lhs_buf, 0, -1, false), "\n")
       h.assert_contains(lhs_after_space, "[STAGE]")
       h.assert_contains(lhs_after_space, "● 1 queued")
+      h.assert_contains(lhs_after_space, "├─ [x] Stage")
       local rhs_after_space = table.concat(vim.api.nvim_buf_get_lines(rhs_buf, 0, -1, false), "\n")
       h.assert_contains(rhs_after_space, "[x] Stage")
       h.assert_contains(rhs_after_space, "● queued")
-      -- Pressing <CR> on LHS with an action queued must re-enter RHS rather than submitting
+
+      -- Pressing <CR> on top-level #0 with an action queued enters normal RHS issue card
+      feed_key("k")
       feed_key("<CR>", "mx")
-      h.assert_eq(vim.api.nvim_get_current_win(), recovered_rhs_win, "<CR> on LHS must enter RHS even when actions are queued")
+      h.assert_eq(vim.api.nvim_get_current_win(), recovered_rhs_win, "<CR> on top-level issue enters RHS card")
       vim.api.nvim_set_current_win(lhs_win)
+
+      -- Dropdown item 2: Convo history -> <CR> renders scrollable chat thread in RHS
+      feed_key("j")
+      feed_key("j")
+      feed_key("<CR>", "mx")
+      h.assert_eq(vim.api.nvim_get_current_win(), recovered_rhs_win, "<CR> on Convo history must focus RHS chat pane")
+      local hist_txt = table.concat(vim.api.nvim_buf_get_lines(rhs_buf, 0, -1, false), "\n")
+      h.assert_contains(hist_txt, "[Convo History]")
+      h.assert_contains(hist_txt, "┃ agy")
+      h.assert_contains(hist_txt, "Summary 0")
+      h.assert_contains(hist_txt, "┌─ Message #0")
+      h.assert_true(vim.bo[rhs_buf].modifiable, "Cursor starts in editable chat input box")
+
+      -- Free scrolling in history transcript (modifiable=false) & <Tab> back to input box
+      feed_key("gg")
+      h.assert_false(vim.bo[rhs_buf].modifiable, "Transcript history area is read-only & freely scrollable")
+      h.assert_true(vim.api.nvim_win_get_cursor(recovered_rhs_win)[1] <= 3)
+      feed_key("<Tab>", "mx")
+      h.assert_true(vim.bo[rhs_buf].modifiable, "<Tab> returns to editable chat input box")
+
+      -- Tamper guard heals corrupted header in Convo History mode
+      vim.api.nvim_buf_set_lines(rhs_buf, 0, 2, false, { "CORRUPTED_HIST", "HACKED_HIST" })
+      vim.api.nvim_exec_autocmds("TextChanged", { buffer = rhs_buf })
+      local healed_hist = table.concat(vim.api.nvim_buf_get_lines(rhs_buf, 0, -1, false), "\n")
+      h.assert_false(healed_hist:find("CORRUPTED_HIST", 1, true) ~= nil)
+      h.assert_contains(healed_hist, "[Convo History]")
+
+      -- Empty chat submit blocked cleanly
+      local chat_msgs = h.capture_notify()
+      feed_key("<CR>", "mx")
+      h.assert_contains(chat_msgs[#chat_msgs].msg, "must not be empty")
+      h.assert_true(vim.api.nvim_win_is_valid(recovered_rhs_win))
+
+      -- Typing in REAL Insert mode (`i...<Esc>`): Insert <Esc> exits Insert mode staying in RHS; Normal <Esc> returns to LHS (<CR> back in!)
+      feed_key("i- Check edge case on line 1<Esc>", "mtx", false)
+      local typed_txt = table.concat(vim.api.nvim_buf_get_lines(rhs_buf, 0, -1, false), "\n")
+      h.assert_contains(typed_txt, "- Check edge case on line 1")
+      h.assert_eq(vim.api.nvim_get_current_win(), recovered_rhs_win, "Insert <Esc> stays in RHS")
+
+      -- Normal-mode <Esc> returns to LHS cleanly; re-entering Convo History via <CR> preserves draft
+      feed_key("<Esc>", "mx")
+      h.assert_eq(vim.api.nvim_get_current_win(), lhs_win, "Normal-mode <Esc> returns to LHS")
+      feed_key("<CR>", "mx")
+      h.assert_eq(vim.api.nvim_get_current_win(), recovered_rhs_win)
+
+      -- Real rollback on failed dispatch (uses actual store.chat_issue + real board.refresh, NOT mocked!)
+      h.patch(cli, "run_async", function(args, cb)
+        local msg_arg = nil
+        for _, a in ipairs(args) do
+          if a:sub(1, 10) == "--message=" then
+            msg_arg = a:sub(11)
+          end
+        end
+        local py = string.format([[
+import json, sys; sys.path.insert(0, %q)
+from pathlib import Path
+from munchkin import store
+res = store.chat_issue(Path(%q), 0, %q, lambda *a: {"ok": True, "mode": "headless"}, lambda *a: {"ok": False, "error": "temporary dispatch error"})
+print(json.dumps(res))
+]], cli.plugin_root() .. "/python", repo, msg_arg or "")
+        local out = vim.system({ "python3", "-c", py }, { text = true }):wait()
+        cb(false, vim.json.decode(out.stdout))
+      end)
+      feed_key("<CR>", "mx")
+      local restored_txt = table.concat(vim.api.nvim_buf_get_lines(rhs_buf, 0, -1, false), "\n")
+      h.assert_contains(restored_txt, "- Check edge case on line 1")
+      h.assert_false(restored_txt:find("┃ You", 1, true) ~= nil, "Failed dispatch must roll back optimistic You block after real refresh")
+
+      -- Real multi-line Insert mode via <C-j> and DIRECT Insert-mode <CR> send (WITHOUT pressing <Esc> first!):
+      -- kicks ONLY chat for Issue #0 and must NOT flush/clear queued [STAGE] on LHS!
+      feed_key("A<C-j>Second line detail", "mtx", false)
+      local chat_kicked = nil
+      h.patch(cli, "run_async", function(args, cb)
+        chat_kicked = args
+        local msg_arg = nil
+        for _, a in ipairs(args) do
+          if a:sub(1, 10) == "--message=" then
+            msg_arg = a:sub(11)
+          end
+        end
+        local py = string.format([[
+import json, sys; sys.path.insert(0, %q)
+from pathlib import Path
+from munchkin import store
+res = store.chat_issue(Path(%q), 0, %q, lambda *a: {"ok": True, "mode": "headless"}, lambda *a: {"ok": True, "mode": "headless"})
+print(json.dumps(res))
+]], cli.plugin_root() .. "/python", repo, msg_arg or "")
+        local out = vim.system({ "python3", "-c", py }, { text = true }):wait()
+        cb(out.code == 0, vim.json.decode(out.stdout))
+      end)
+      feed_key("<CR>", "mtx", false)
+      h.wait_for(1000, function() return chat_kicked ~= nil end, "Convo Insert-mode <CR> did not dispatch")
+      h.assert_eq(vim.api.nvim_get_mode().mode, "n", "Insert-mode <CR> must exit Insert mode cleanly")
+      h.assert_true(chat_kicked ~= nil)
+      h.assert_eq(chat_kicked[1], "chat")
+      h.assert_eq(chat_kicked[4], "--id")
+      h.assert_eq(chat_kicked[5], "0")
+      h.assert_eq(chat_kicked[6], "--message=- Check edge case on line 1\nSecond line detail")
+      local lhs_still_queued = table.concat(vim.api.nvim_buf_get_lines(lhs_buf, 0, -1, false), "\n")
+      h.assert_contains(lhs_still_queued, "[STAGE]", "Chat <CR> must NOT batch-submit queued board actions")
+      h.assert_contains(lhs_still_queued, "● 1 queued")
+      local hist_after_send = table.concat(vim.api.nvim_buf_get_lines(rhs_buf, 0, -1, false), "\n")
+      h.assert_contains(hist_after_send, "┃ You")
+      h.assert_contains(hist_after_send, "- Check edge case on line 1")
+      h.assert_contains(hist_after_send, "Second line detail")
+
+      -- Agent calls log_reply -> real board.refresh() keeps BOTH earlier You message and agent reply
+      local rep_out = vim.system({
+        "python3", "-c", string.format([[
+import sys; sys.path.insert(0, %q)
+from pathlib import Path
+from munchkin import store
+store.log_reply(Path(%q), 0, "agy", "c-board-1", "Verified edge case and fixed line 1.")
+]], cli.plugin_root() .. "/python", repo),
+      }, { text = true }):wait()
+      h.assert_eq(rep_out.code, 0)
+      board.refresh()
+      local hist_after_reply = table.concat(vim.api.nvim_buf_get_lines(rhs_buf, 0, -1, false), "\n")
+      h.assert_contains(hist_after_reply, "┃ You")
+      h.assert_contains(hist_after_reply, "- Check edge case on line 1")
+      h.assert_contains(hist_after_reply, "Verified edge case and fixed line 1.")
+
+      -- <Tab> jumps to history area, then <Esc> returns to LHS; collapse #0 dropdown via <Space> before staging note & selecting #1
+      feed_key("<Tab>", "mx")
+      h.assert_false(vim.bo[rhs_buf].modifiable)
+      feed_key("<Esc>", "mx")
+      h.assert_eq(vim.api.nvim_get_current_win(), lhs_win)
+      feed_key("k")
+      feed_key("k")
+      feed_key("<Space>", "mx")
+      local lhs_collapsed = table.concat(vim.api.nvim_buf_get_lines(lhs_buf, 0, -1, false), "\n")
+      h.assert_false(lhs_collapsed:find("Convo history", 1, true) ~= nil)
+
       board.set_comment(0, "Stage note for #0")
       local lhs_after_stage = table.concat(vim.api.nvim_buf_get_lines(lhs_buf, 0, -1, false), "\n")
       h.assert_contains(lhs_after_stage, "[STAGE +MSG]")
@@ -249,9 +454,28 @@ store.approve_issues(Path(%q), [3], False)
       board.toggle_box("drop")
       board.set_comment(1, "Ignored comment on dropped #1")
 
-      -- Switch to Staged column -> verify label is [ ] Approve, queue #2
+      -- Switch to Staged column -> verify label is [ ] Approve, test single staged comment <CR> kick WITHOUT submitting #0/#1 drafts, then queue #2 Approve
       h.assert_eq(board.switch_tab(1), "staged")
       h.assert_contains(table.concat(vim.api.nvim_buf_get_lines(rhs_buf, 0, -1, false), "\n"), "[ ] Approve")
+      vim.api.nvim_set_current_win(recovered_rhs_win)
+      feed_key("j")
+      local staged_comment_payload = nil
+      h.patch(cli, "run_async", function(args, cb)
+        if args[1] == "apply" then
+          staged_comment_payload = vim.json.decode(args[5])
+        end
+        cb(true, { ok = true, commented = { { id = 2 } }, dispatched = { { agent = "agy", convo_id = "c-board-2", ok = true } } })
+      end)
+      feed_key("iQuick staged note<CR>", "mtx", false)
+      h.wait_for(1000, function() return staged_comment_payload ~= nil end, "Staged card <CR> did not dispatch")
+      h.assert_true(staged_comment_payload ~= nil)
+      h.assert_eq(#(staged_comment_payload.stage or {}), 0, "Staged card <CR> must NOT batch-submit #0 stage")
+      h.assert_eq(#(staged_comment_payload.drop or {}), 0, "Staged card <CR> must NOT batch-submit #1 drop")
+      h.assert_eq(staged_comment_payload.comment[1].id, 2)
+      h.assert_eq(staged_comment_payload.comment[1].comment, "Quick staged note")
+      local lhs_after_staged_cr = table.concat(vim.api.nvim_buf_get_lines(lhs_buf, 0, -1, false), "\n")
+      h.assert_contains(lhs_after_staged_cr, "● 2 queued", "Queued #0 Stage and #1 Drop must stay queued after card <CR>")
+      vim.api.nvim_set_current_win(lhs_win)
       board.toggle_box("primary")
 
       -- Switch to Fixed column -> verify label is [ ] Re-stage, queue #3 with comment

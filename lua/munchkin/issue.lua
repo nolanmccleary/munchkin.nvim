@@ -188,7 +188,7 @@ local function render()
   local agent_end_line = #lines
 
   table.insert(lines, "")
-  local hdr_mid = " (i edit · Esc then <CR> send) "
+  local hdr_mid = " (i edit · <CR> send · <C-j> newline) "
   local hdr_trail = string.rep("─", math.max(4, bw - vim.fn.strdisplaywidth("┌─ Issue Description" .. hdr_mid)))
   local msg_header_line = push_segments(lines, hl_prefix, {
     { text = "  ┌─ ", group = "MunchkinBorder" },
@@ -364,6 +364,11 @@ local function on_cursor_moved()
   local z = S.zones
   local mode = vim.api.nvim_get_mode().mode
   if mode:sub(1, 1) == "i" then
+    sync_message_from_buf()
+    z = S.zones
+    if not z then
+      return
+    end
     local pos = vim.api.nvim_win_get_cursor(S.win)
     local clamped = math.max(z.msg_start_line, math.min(z.msg_end_line, pos[1]))
     S.last_zone = 2
@@ -430,8 +435,48 @@ local function jump_zone()
   end
 end
 
+local function disable_insert_plugins(buf)
+  if not is_valid_buf(buf) then
+    return
+  end
+  vim.b[buf].autopairs_enabled = false
+  vim.b[buf].minipairs_disable = true
+  vim.b[buf].completion = false
+  local ok_cmp, cmp = pcall(require, "cmp")
+  if ok_cmp and type(cmp) == "table" and type(cmp.setup) == "table" then
+    if type(cmp.setup.filetype) == "function" then
+      pcall(cmp.setup.filetype, { "munchkin-detail", "munchkin-compose", "munchkin-issues" }, { enabled = false })
+    end
+    if type(cmp.setup.buffer) == "function" then
+      pcall(vim.api.nvim_buf_call, buf, function()
+        pcall(cmp.setup.buffer, { enabled = false })
+      end)
+    end
+    if type(cmp.abort) == "function" then
+      pcall(cmp.abort)
+    end
+  end
+end
+
+local function install_insert_maps(buf)
+  if not is_valid_buf(buf) then
+    return
+  end
+  local function on_insert_cr()
+    vim.schedule(function()
+      M.submit()
+    end)
+    return vim.api.nvim_replace_termcodes("<Esc>", true, false, true)
+  end
+  vim.keymap.set("i", "<CR>", on_insert_cr, { buffer = buf, silent = true, expr = true })
+  vim.keymap.set("i", "<kEnter>", on_insert_cr, { buffer = buf, silent = true, expr = true })
+  vim.keymap.set("i", "<S-CR>", "<CR>", { buffer = buf, silent = true })
+  vim.keymap.set("i", "<C-j>", "<CR>", { buffer = buf, silent = true })
+end
+
 local function setup_keymaps(buf)
   local opts = { buffer = buf, silent = true, nowait = true }
+  disable_insert_plugins(buf)
   vim.keymap.set("n", "<Space>", function()
     if not is_valid_win(S.win) or not S.zones then
       return
@@ -443,9 +488,51 @@ local function setup_keymaps(buf)
   end, opts)
   vim.keymap.set("n", "<Tab>", jump_zone, opts)
   vim.keymap.set("n", "<CR>", function() M.submit() end, opts)
+  vim.keymap.set("n", "<kEnter>", function() M.submit() end, opts)
+  install_insert_maps(buf)
+  for _, key in ipairs({ "i", "a", "A", "I", "o", "O" }) do
+    vim.keymap.set("n", key, function()
+      if vim.bo[S.buf].modifiable then
+        vim.api.nvim_feedkeys(key, "ni", false)
+        return
+      end
+      if S.zones and is_valid_win(S.win) then
+        S.last_zone = 2
+        vim.bo[S.buf].modifiable = true
+        S.suppress_sync = true
+        pcall(vim.api.nvim_win_set_cursor, S.win, { S.zones.msg_start_line, 0 })
+        S.suppress_sync = false
+        vim.api.nvim_feedkeys((key == "a" or key == "A") and "A" or "i", "ni", false)
+      end
+    end, opts)
+  end
   vim.keymap.set("n", "q", function() M.close() end, opts)
-  vim.keymap.set("n", "<Esc>", function() M.close() end, opts)
+  vim.keymap.set("n", "<Esc>", function()
+    if S.last_zone == 2 and S.zones and is_valid_win(S.win) then
+      S.last_zone = 1
+      vim.bo[S.buf].modifiable = false
+      local row = S.selected_idx and (S.zones.agent_start_line + S.selected_idx - 1) or S.zones.agent_start_line
+      S.suppress_sync = true
+      pcall(vim.api.nvim_win_set_cursor, S.win, { row, 0 })
+      S.suppress_sync = false
+      return
+    end
+    M.close()
+  end, { buffer = buf, silent = true })
 
+  vim.api.nvim_create_autocmd("InsertEnter", {
+    buffer = buf,
+    callback = function()
+      disable_insert_plugins(buf)
+      install_insert_maps(buf)
+      vim.schedule(function()
+        if is_valid_buf(buf) then
+          disable_insert_plugins(buf)
+          install_insert_maps(buf)
+        end
+      end)
+    end,
+  })
   vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI", "InsertLeave" }, {
     buffer = buf,
     callback = sync_message_from_buf,
@@ -453,6 +540,18 @@ local function setup_keymaps(buf)
   vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI" }, {
     buffer = buf,
     callback = on_cursor_moved,
+  })
+  vim.api.nvim_create_autocmd("WinEnter", {
+    buffer = buf,
+    callback = function()
+      local function enforce()
+        if is_valid_win(S.win) and is_valid_buf(S.buf) and vim.api.nvim_win_get_buf(S.win) == S.buf then
+          configure_win(S.win)
+        end
+      end
+      enforce()
+      vim.schedule(enforce)
+    end,
   })
 end
 
@@ -538,7 +637,7 @@ function M.submit()
     "--repo", repo,
     "--agent", tostring(sess.agent),
     "--convo", tostring(sess.convo_id),
-    "--message", clean_msg,
+    "--message=" .. clean_msg,
   }, function(ok, res)
     if ok and type(res) == "table" and res.ok then
       notify_info(string.format("sent issue to %s/%s (%s)", tostring(sess.agent), short_id, tostring(res.mode or "dispatched")))

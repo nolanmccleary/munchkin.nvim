@@ -107,6 +107,7 @@ Every state transition has a single authoritative entry point.
 | Command | Behavior & Invariants |
 | :--- | :--- |
 | **`:MunchkinInit`** | Initializes `.munchkin/` (`.state.json` with `paused: false`, `next_issue_id: 0`), installs `.agents/plugins/munchkin/`, and adds `.munchkin/` and `.agents/plugins/munchkin/` to `.git/info/exclude`. |
+| **`:MunchkinRestart[!]`** | Refreshes `.agents/plugins/munchkin/`, hot-reloads live stdio MCP server modules (`SIGUSR1` + `mcp_reload_seq` + `notifications/tools/list_changed`, or `SIGTERM` with `!`) without dropping active agent pipes, and restarts the Neovim watcher. |
 | **`:MunchkinPause [convo]`** | Valid only when initialized. Sets `paused: true` repo-wide (or adds the resolved conversation to `paused_sessions`). Paused hooks pass through so targeted agent(s) behave as normal. |
 | **`:MunchkinResume [convo]`** | Valid only when initialized. Clears repo-wide `paused` and `paused_sessions` (or removes the resolved conversation from `paused_sessions`), restoring hook enforcement. |
 | **`:MunchkinClear[!]`** | Destroys `.munchkin/` and `.agents/plugins/munchkin/`, removes Munchkin entries from `.git/info/exclude`, and surgically strips any Munchkin-injected lines/blocks from `AGENTS.md` or `hooks.json` without deleting user-owned files. |
@@ -115,7 +116,7 @@ Every state transition has a single authoritative entry point.
 | **`:MunchkinApprove [-all \| <id...>]`** | Single entry point to close issues: sets `fixed: true` and moves `staged/` → `fixed/`. Accepts `-all` or one/more issue IDs (e.g., `:MunchkinApprove 1 2`). |
 | **`:MunchkinReopen <id...>`** | Reopens completed issues: sets `fixed: false` and moves `fixed/` → `staged/`. |
 | **`:MunchkinTransfer <id> <agent> <convo_prefix>`** | Explicitly reassigns an issue (resolving unique conversation ID prefixes): moves the YAML to `<agent>/<convo_id>/<current_bucket>/`, appends the previous `{agent, convo_id}` to `ownership_history`, and clears stale `pending_updates` on the previous owner. |
-| **`:MunchkinStatus` / `:MunchkinIssues`** | Displays current initialization state, counts, and live sessions, or opens the two-pane interactive issue UI (single visible column across `Pending` / `Staged` / `Fixed` on LHS, rendered YAML card with `[ ] Stage`/`Approve`/`Re-stage`, `Comments`, `[ ] Drop` boxes on RHS, `<Space>` toggle, `<CR>` enter card, `c` batched submit). |
+| **`:MunchkinStatus` / `:MunchkinIssues`** | Displays current initialization state, counts, and live sessions, or opens the two-pane interactive issue UI (`Pending`/`Staged`/`Fixed` on LHS, `<Space>` dropdown with `[ ] Stage`/`Approve`/`Re-stage` + `Convo history`, rendered RHS card & scrollable interactive Convo History chat view, `c` batched submit). |
 | **`:MunchkinIssue`** | Opens an interactive floating composer listing known agent sessions from `.munchkin/.state.json` (`<Space>` radio select), validates a non-empty issue description, and kicks it on `<CR>` so the agent investigates and specs out the issue via `munchkin_create_issue`. |
 | **`:MunchkinBoard` / `:MunchkinDiff [id]`** | `:MunchkinBoard` aliases `:MunchkinIssues`; `:MunchkinDiff` opens a working-tree `git diff` scratch buffer scoped to an issue's `files_touched`. |
 
@@ -157,6 +158,7 @@ All agent reads/mutations of `.munchkin/` go through a local stdio MCP server co
 - `munchkin_drop_issue`: Requests user approval (`force_ask` in `PreToolUse`) to delete an obsolete or superseded issue YAML and reconcile `.state.json`.
 - `munchkin_ask_agent`: Gated by `force_ask`; dispatches an asynchronous consultation to `(target_agent, target_convo_id)` via `consults/<id>.convo.txt`.
 - `munchkin_reply_consult`: Appends a reply to `consults/<id>.convo.txt` and dispatches/queues delivery back to the requesting agent.
+- `munchkin_log_reply`: Appends a concise agent reply (and optional terminal-side `user_message`) to `consults/<id>.convo.txt` and clears `pending_replies[id]`.
 
 ---
 

@@ -215,6 +215,36 @@ function M.register()
     require("munchkin").ensure_watcher(repo())
   end, { nargs = 0 })
 
+  vim.api.nvim_create_user_command("MunchkinRestart", function(opts)
+    local r = repo()
+    local args = { "restart", "--repo", r }
+    if opts.bang then
+      table.insert(args, "--hard")
+    end
+    local ok, data = cli.run_sync(args)
+    if not ok then
+      notify_err(format_err(data))
+      return
+    end
+    require("munchkin").ensure_watcher(r)
+    pcall(function()
+      require("munchkin.board")._on_fs_change()
+    end)
+    local n = #(data.signaled_pids or {})
+    local msg = string.format(
+      "restarted (%s, seq=%s, signaled=%d MCP %s)",
+      tostring(data.mode or "reload"),
+      tostring(data.reload_seq or 1),
+      n,
+      n == 1 and "process" or "processes"
+    )
+    local u = #(data.untracked_pids or {})
+    if not opts.bang and u > 0 then
+      msg = msg .. string.format("; found %d untracked MCP %s — run :MunchkinRestart! to hard-stop", u, u == 1 and "process" or "processes")
+    end
+    notify_info(msg)
+  end, { nargs = 0, bang = true })
+
   vim.api.nvim_create_user_command("MunchkinPause", function(opts)
     local args = { "pause", "--repo", repo() }
     if opts.fargs[1] and opts.fargs[1] ~= "" then

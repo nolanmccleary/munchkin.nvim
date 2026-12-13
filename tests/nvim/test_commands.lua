@@ -79,6 +79,12 @@ print(__import__("json").dumps(res))
       local _, st_ro = cli.run_sync({ "status", "--repo", repo })
       h.assert_eq(st_ro.counts.staged, 1)
 
+      vim.cmd("MunchkinRestart")
+      h.assert_contains(msgs[#msgs].msg, "restarted (reload")
+
+      vim.cmd("MunchkinRestart!")
+      h.assert_contains(msgs[#msgs].msg, "restarted (hard")
+
       vim.cmd("MunchkinClear!")
       h.assert_true(vim.uv.fs_stat(repo .. "/.munchkin") == nil)
     end)
@@ -102,6 +108,98 @@ print(__import__("json").dumps(res))
 
       vim.cmd("MunchkinTransfer bad args")
       h.assert_eq(msgs[#msgs].level, vim.log.levels.ERROR)
+
+      vim.cmd("MunchkinRestart")
+      h.assert_eq(msgs[#msgs].level, vim.log.levels.ERROR)
+    end)
+
+    it("exercises MunchkinRestart and MunchkinRestart! against a live MCP server subprocess", function()
+      local repo = h.mk_tmp_git_repo("cmds_restart_live")
+      vim.fn.chdir(repo)
+      local msgs = h.capture_notify()
+
+      vim.cmd("MunchkinInit")
+      local stdin_pipe = vim.uv.new_pipe(false)
+      local stdout_pipe = vim.uv.new_pipe(false)
+      local stderr_pipe = vim.uv.new_pipe(false)
+      local stdout_buf = ""
+      local exited = false
+      local exit_code = nil
+
+      local handle, pid = vim.uv.spawn("python3", {
+        args = { "-m", "munchkin.cli", "mcp", "--repo", repo },
+        env = {
+          "PATH=" .. tostring(vim.env.PATH or "/usr/bin:/bin"),
+          "PYTHONPATH=" .. cli.plugin_root() .. "/python",
+          "ANTIGRAVITY_CONVERSATION_ID=c-nvim-restart",
+        },
+        stdio = { stdin_pipe, stdout_pipe, stderr_pipe },
+      }, function(code)
+        exit_code = code
+        exited = true
+      end)
+      h.assert_true(handle ~= nil and pid ~= nil, "failed to spawn MCP server process")
+
+      stdout_pipe:read_start(function(err, data)
+        if not err and data then
+          stdout_buf = stdout_buf .. data
+        end
+      end)
+
+      local function cleanup_proc()
+        pcall(function() stdout_pipe:read_stop() end)
+        pcall(function() stderr_pipe:read_stop() end)
+        pcall(function() if not stdin_pipe:is_closing() then stdin_pipe:close() end end)
+        pcall(function() if not stdout_pipe:is_closing() then stdout_pipe:close() end end)
+        pcall(function() if not stderr_pipe:is_closing() then stderr_pipe:close() end end)
+        if handle and not handle:is_closing() and not exited then
+          pcall(function() handle:kill("sigkill") end)
+        end
+        vim.wait(1000, function() return exited end, 10)
+        if handle and not handle:is_closing() then
+          pcall(function() handle:close() end)
+        end
+      end
+
+      local ok_test, test_err = pcall(function()
+        h.wait_for(3000, function()
+          local ok_s, st = cli.run_sync({ "status", "--repo", repo })
+          if not ok_s or type(st) ~= "table" then
+            return false
+          end
+          local ok_json, dec = pcall(vim.json.decode, h.read_file(repo .. "/.munchkin/.state.json"))
+          if not ok_json or type(dec) ~= "table" then
+            return false
+          end
+          for _, p in ipairs(dec.mcp_pids or {}) do
+            if p == pid then
+              return true
+            end
+          end
+          return false
+        end, "MCP subprocess never registered PID in .state.json")
+
+        vim.cmd("MunchkinRestart")
+        h.assert_contains(msgs[#msgs].msg, "signaled=1 MCP process")
+        h.wait_for(3000, function()
+          return stdout_buf:find("notifications/tools/list_changed", 1, true) ~= nil
+        end, "Live MCP server did not emit notifications/tools/list_changed after :MunchkinRestart")
+        h.assert_false(exited, ":MunchkinRestart reload should keep MCP process running")
+
+        -- Verify same process still responds to initialize after reload
+        stdin_pipe:write('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n')
+        h.wait_for(3000, function()
+          return stdout_buf:find('"serverInfo"', 1, true) ~= nil
+        end, "Reloaded MCP process did not respond to initialize")
+
+        vim.cmd("MunchkinRestart!")
+        h.assert_contains(msgs[#msgs].msg, "restarted (hard")
+        h.assert_contains(msgs[#msgs].msg, "signaled=1 MCP process")
+        h.wait_for(3000, function() return exited end, ":MunchkinRestart! must terminate MCP server process")
+        h.assert_true(exit_code ~= nil)
+      end)
+      cleanup_proc()
+      h.assert_true(ok_test, test_err)
     end)
   end)
 end

@@ -6,7 +6,10 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
+import signal
+import subprocess
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -94,6 +97,10 @@ def _default_state() -> dict[str, Any]:
         "sessions": {},
         "last_processed_comments_hash": {},
         "pending_updates": {},
+        "pending_replies": {},
+        "pending_issue_prompts": {},
+        "mcp_reload_seq": 0,
+        "mcp_pids": [],
         "stop_retries": {},
         "bg_task_awaits": {},
         "consults": {
@@ -209,7 +216,7 @@ def _reconcile_state_dict(repo_root: Path, st: dict[str, Any]) -> None:
     live_ids = {str(r.id) for r in records}
     staged_ids = {str(r.id) for r in records if r.bucket == "staged"}
 
-    for mapping_key in ("last_processed_comments_hash", "pending_updates"):
+    for mapping_key in ("last_processed_comments_hash", "pending_updates", "pending_replies"):
         mapping = st.get(mapping_key, {})
         for k in list(mapping.keys()):
             if k not in live_ids:
@@ -392,6 +399,130 @@ def clear_env(repo_root: Path) -> dict[str, Any]:
     return {"ok": True, "cleared": True}
 
 
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def register_mcp_pid(repo_root: Path, pid: int) -> None:
+    """Record a running MCP server PID in `.state.json` (pruning dead PIDs)."""
+    if not is_initialized(repo_root) or pid <= 0:
+        return
+    with _locked_state(repo_root) as st:
+        live = sorted({int(p) for p in (st.get("mcp_pids") or []) if int(p) > 0 and _pid_alive(int(p))} | {int(pid)})
+        st["mcp_pids"] = live
+
+
+def unregister_mcp_pid(repo_root: Path, pid: int) -> None:
+    """Remove an exiting MCP server PID from `.state.json`."""
+    if not is_initialized(repo_root) or pid <= 0:
+        return
+    with _locked_state(repo_root) as st:
+        live = sorted({int(p) for p in (st.get("mcp_pids") or []) if int(p) > 0 and int(p) != int(pid) and _pid_alive(int(p))})
+        st["mcp_pids"] = live
+
+
+def _discover_mcp_pids(repo_root: Path) -> list[int]:
+    """Discover running `munchkin.cli mcp --repo <repo>` PIDs via untruncated `ps`."""
+    try:
+        proc = subprocess.run(
+            ["ps", "-axww", "-o", "pid=,command="],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    target_repo = str(repo_root.resolve())
+    self_pid = os.getpid()
+    found: set[int] = set()
+    for line in proc.stdout.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        parts = s.split(None, 1)
+        if len(parts) < 2:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        if pid <= 0 or pid == self_pid:
+            continue
+        cmd = parts[1]
+        if not re.search(r"\bmunchkin\.cli\b.*\bmcp\b", cmd):
+            continue
+        m_repo = re.search(r"--repo(?:\s+|=)(.+)$", cmd)
+        if not m_repo:
+            continue
+        raw_repo = m_repo.group(1).strip()
+        if " --" in raw_repo:
+            raw_repo = raw_repo.split(" --", 1)[0].strip()
+        raw_repo = raw_repo.strip("'\"")
+        if not raw_repo:
+            continue
+        try:
+            if str(Path(raw_repo).resolve()) == target_repo:
+                found.add(pid)
+        except OSError:
+            continue
+    return sorted(found)
+
+
+def restart_env(
+    repo_root: Path,
+    munchkin_root: Path,
+    *,
+    hard: bool = False,
+    python_exe: str | None = None,
+) -> dict[str, Any]:
+    """Refresh plugin bundle and hot-reload (or hard-stop if `hard=True`) running MCP server(s)."""
+    if not is_initialized(repo_root):
+        raise MunchkinError("Munchkin is not initialized in this repo. Run :MunchkinInit first.")
+    plugin_dir = plugin_gen.install_agy_plugin(repo_root, munchkin_root, python_exe=python_exe)
+    plugin_gen.add_git_excludes(repo_root)
+
+    signaled: list[int] = []
+    untracked: list[int] = []
+    with _locked_state(repo_root) as st:
+        seq = int(st.get("mcp_reload_seq", 0)) + 1
+        st["mcp_reload_seq"] = seq
+        live_pids = sorted({int(p) for p in (st.get("mcp_pids") or []) if int(p) > 0 and _pid_alive(int(p))})
+        discovered = _discover_mcp_pids(repo_root)
+        untracked = sorted(p for p in discovered if p not in set(live_pids))
+        targets = sorted(set(live_pids) | set(untracked)) if hard else live_pids
+        sig = signal.SIGTERM if hard else getattr(signal, "SIGUSR1", None)
+        if sig is not None:
+            for p in targets:
+                try:
+                    os.kill(p, sig)
+                    signaled.append(p)
+                except OSError:
+                    pass
+        st["mcp_pids"] = [] if hard else live_pids
+
+    return {
+        "ok": True,
+        "mode": "hard" if hard else "reload",
+        "reload_seq": seq,
+        "signaled_pids": signaled,
+        "untracked_pids": untracked,
+        "plugin_dir": str(plugin_dir),
+    }
+
+
 def register_session(
     repo_root: Path,
     agent: str,
@@ -440,6 +571,7 @@ def create_issue(
     issue_summary: str,
     proposed_fix: str,
     assignee: dict[str, str] | None = None,
+    user_message: str | None = None,
 ) -> IssueRecord:
     """Create a new issue YAML in `.munchkin/<agent>/<convo_id>/issues/`."""
     with _locked_state(repo_root) as st:
@@ -466,6 +598,16 @@ def create_issue(
                 "convo_id": assignee["convo_id"],
             }
         atomic_write_text(ypath, dumps_issue_yaml(data))
+        stashed = str(st.get("pending_issue_prompts", {}).pop(session_key(agent, convo_id), "") or "").strip()
+        init_user = str(user_message or "").strip() or stashed
+        if init_user:
+            append_history(repo_root, issue_id, "user", init_user, role="user")
+        init_body = (
+            f"Title: {title}\n"
+            f"Summary: {issue_summary.strip()}\n"
+            f"Proposed Fix: {proposed_fix.strip()}"
+        )
+        append_history(repo_root, issue_id, f"{agent} ({convo_id[:8]})", init_body, role="agent")
         return IssueRecord(
             id=issue_id,
             bucket="issues",
@@ -791,9 +933,12 @@ def process_issues(
                 continue
 
             for rec in group_recs:
-                hashes[str(rec.id)] = hash_text(str(rec.data.get("staging_comments", "")))
+                cmt = str(rec.data.get("staging_comments", ""))
+                hashes[str(rec.id)] = hash_text(cmt)
                 st.setdefault("pending_updates", {})[str(rec.id)] = True
                 st.setdefault("stop_retries", {}).pop(session_key(t_agent, t_convo), None)
+                if cmt.strip():
+                    append_history(repo_root, rec.id, "user", cmt.strip(), role="user")
                 processed_ids.append(rec.id)
 
             kicks.append(((t_agent, t_convo), _build_process_prompt(group_recs), pf, group_recs))
@@ -880,6 +1025,9 @@ def drop_issues(repo_root: Path, issue_ids: list[int]) -> dict[str, Any]:
                 raise MunchkinError(f"Issue #{iid} not found.")
             if rec.path.exists():
                 rec.path.unlink()
+            cpath = consult_path(repo_root, rec.id)
+            if cpath.exists():
+                cpath.unlink()
             dropped.append({"id": rec.id, "bucket": rec.bucket, "path": str(rec.path)})
         _reconcile_state_dict(repo_root, st)
     return {"ok": True, "dropped": dropped}
@@ -927,6 +1075,9 @@ def apply_batch(
             if rec is not None:
                 if rec.path.exists():
                     rec.path.unlink()
+                cpath = consult_path(repo_root, rec.id)
+                if cpath.exists():
+                    cpath.unlink()
                 dropped.append({"id": rec.id, "bucket": rec.bucket, "path": str(rec.path)})
         if dropped:
             _reconcile_state_dict(repo_root, st)
@@ -1050,6 +1201,8 @@ def apply_batch(
                 st.setdefault("last_processed_comments_hash", {})[str(rec.id)] = hash_text(
                     str(data.get("staging_comments", ""))
                 )
+                if cmt.strip():
+                    append_history(repo_root, rec.id, "user", cmt.strip(), role="user")
                 recs_for_group.append(new_rec)
 
             kicks.append(((t_agent, t_convo), _build_batch_prompt(prompt_actions), pf, recs_for_group))
@@ -1123,6 +1276,7 @@ def transfer_issue(
 
 
 def _apply_staging_update(
+    repo_root: Path,
     st: dict[str, Any],
     rec: IssueRecord,
     staging: str,
@@ -1138,7 +1292,15 @@ def _apply_staging_update(
             data["files_touched"] = explicit_files
     atomic_write_text(rec.path, dumps_issue_yaml(data))
     st.get("pending_updates", {}).pop(str(rec.id), None)
+    st.get("pending_replies", {}).pop(str(rec.id), None)
     st.get("stop_retries", {}).pop(session_key(rec.agent, rec.convo_id), None)
+    hist_body = staging.strip()
+    if files_touched:
+        explicit_files = sorted({f for f in files_touched if f})
+        if explicit_files:
+            hist_body = f"{hist_body}\nFiles: {', '.join(explicit_files)}" if hist_body else f"Files: {', '.join(explicit_files)}"
+    if hist_body:
+        append_history(repo_root, rec.id, f"{rec.agent} ({rec.convo_id[:8]})", hist_body, role="agent")
     return IssueRecord(
         id=rec.id,
         bucket=rec.bucket,
@@ -1158,7 +1320,7 @@ def update_staging(
     """Update `staging` (and replace `files_touched` when provided) on a staged issue, clearing pending update."""
     with _locked_state(repo_root) as st:
         rec = get_issue(repo_root, issue_id)
-        return _apply_staging_update(st, rec, staging, files_touched)
+        return _apply_staging_update(repo_root, st, rec, staging, files_touched)
 
 
 def update_staging_batch(
@@ -1181,7 +1343,7 @@ def update_staging_batch(
             if rec.bucket != "staged":
                 raise MunchkinError(f"Issue #{iid} is in '{rec.bucket}/'; only staged issues can update staging.")
             targets.append((rec, str(entry["staging"]), entry.get("files_touched")))
-        return [_apply_staging_update(st, rec, staging, ft) for rec, staging, ft in targets]
+        return [_apply_staging_update(repo_root, st, rec, staging, ft) for rec, staging, ft in targets]
 
 
 def sync_comments(repo_root: Path, issue_id: int, staging_comments: str) -> IssueRecord:
@@ -1194,6 +1356,8 @@ def sync_comments(repo_root: Path, issue_id: int, staging_comments: str) -> Issu
         data["staging_comments"] = staging_comments
         atomic_write_text(rec.path, dumps_issue_yaml(data))
         st.setdefault("last_processed_comments_hash", {})[str(issue_id)] = hash_text(staging_comments)
+        if staging_comments.strip():
+            append_history(repo_root, issue_id, "user", staging_comments.strip(), role="user")
         return IssueRecord(
             id=rec.id,
             bucket=rec.bucket,
@@ -1272,14 +1436,76 @@ def record_touched_file(repo_root: Path, agent: str, convo_id: str, rel_path: st
                 atomic_write_text(rec.path, dumps_issue_yaml(data))
 
 
-def _append_consult_line(repo_root: Path, issue_id: int, speaker_agent: str, speaker_convo: str, text: str) -> Path:
+_HISTORY_HDR_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2})\] (.+?):\s*$")
+_LEGACY_CONSULT_RE = re.compile(r"^([A-Za-z0-9_-]+ \([^)]+\)): (.*)$")
+
+
+def append_history(
+    repo_root: Path,
+    issue_id: int,
+    speaker: str,
+    text: str,
+    *,
+    role: str = "agent",
+) -> Path:
+    """Append a structured timestamped message block to `.munchkin/consults/<id>.convo.txt`."""
+    clean = str(text or "").strip()
     cpath = consult_path(repo_root, issue_id)
     cpath.parent.mkdir(parents=True, exist_ok=True)
+    if not clean:
+        return cpath
+    ts = time.strftime("%Y-%m-%d %H:%M")
+    body_lines = ["  " + ln for ln in clean.splitlines()]
+    block = f"[{ts}] {speaker}:\n" + "\n".join(body_lines) + "\n\n"
     existing = cpath.read_text(encoding="utf-8") if cpath.exists() else ""
-    body = text.strip().replace("\n", "\n  ")
-    entry = f"{speaker_agent} ({speaker_convo}): {body}\n"
-    atomic_write_text(cpath, existing + entry)
+    if existing and not existing.endswith("\n"):
+        existing += "\n"
+    atomic_write_text(cpath, existing + block)
     return cpath
+
+
+def read_history(repo_root: Path, issue_id: int) -> list[dict[str, str]]:
+    """Parse `.munchkin/consults/<id>.convo.txt` into ordered message records."""
+    cpath = consult_path(repo_root, issue_id)
+    if not cpath.is_file():
+        return []
+    entries: list[dict[str, str]] = []
+    cur: dict[str, str] | None = None
+    cur_lines: list[str] = []
+
+    def _flush() -> None:
+        nonlocal cur, cur_lines
+        if cur is not None:
+            body = "\n".join(cur_lines).strip()
+            if body:
+                entries.append({**cur, "body": body})
+        cur = None
+        cur_lines = []
+
+    for ln in cpath.read_text(encoding="utf-8").splitlines():
+        m_hdr = _HISTORY_HDR_RE.match(ln)
+        if m_hdr:
+            _flush()
+            ts, spk = m_hdr.group(1), m_hdr.group(2)
+            cur = {"timestamp": ts, "speaker": spk, "role": "user" if spk == "user" else "agent"}
+            cur_lines = []
+            continue
+        m_leg = _LEGACY_CONSULT_RE.match(ln)
+        if m_leg and not ln.startswith(" "):
+            _flush()
+            spk, rest = m_leg.group(1), m_leg.group(2)
+            cur = {"timestamp": "", "speaker": spk, "role": "user" if spk == "user" else "agent"}
+            cur_lines = [rest]
+            continue
+        if cur is not None:
+            cur_lines.append(ln[2:] if ln.startswith("  ") else ln)
+
+    _flush()
+    return entries
+
+
+def _append_consult_line(repo_root: Path, issue_id: int, speaker_agent: str, speaker_convo: str, text: str) -> Path:
+    return append_history(repo_root, issue_id, f"{speaker_agent} ({speaker_convo})", text, role="agent")
 
 
 def ask_agent(
@@ -1344,13 +1570,13 @@ def reply_consult(
 ) -> dict[str, Any]:
     """Append consult reply and kick caller (or queue into inbox if caller is busy)."""
     rec = get_issue(repo_root, issue_id)
-    cpath = _append_consult_line(repo_root, issue_id, responder_agent, responder_convo_id, answer)
 
     caller_sk = session_key(reply_to_agent, reply_to_convo_id)
     should_queue = False
     pf: dict[str, Any] = {}
 
     with _locked_state(repo_root) as st:
+        cpath = _append_consult_line(repo_root, issue_id, responder_agent, responder_convo_id, answer)
         consults = st.setdefault("consults", {"open_awaits": {}, "inbox": {}, "rounds": {}})
         open_awaits = consults.setdefault("open_awaits", {})
         if caller_sk in open_awaits:
@@ -1419,7 +1645,14 @@ def status_summary(repo_root: Path, *, full: bool = False) -> dict[str, Any]:
     counts = {b: 0 for b in BUCKETS}
     for rec in records:
         counts[rec.bucket] = counts.get(rec.bucket, 0) + 1
-    issues_out = [r.detail_dict() if full else r.summary_dict() for r in records]
+    issues_out: list[dict[str, Any]] = []
+    for r in records:
+        if full:
+            d = r.detail_dict()
+            d["history"] = read_history(repo_root, r.id)
+            issues_out.append(d)
+        else:
+            issues_out.append(r.summary_dict())
     sessions = sorted(
         st.get("sessions", {}).values(),
         key=lambda s: (
@@ -1437,7 +1670,102 @@ def status_summary(repo_root: Path, *, full: bool = False) -> dict[str, Any]:
         "counts": counts,
         "sessions": sessions,
         "pending_updates": st.get("pending_updates", {}),
+        "pending_replies": st.get("pending_replies", {}),
         "issues": issues_out,
+    }
+
+
+def chat_issue(
+    repo_root: Path,
+    issue_id: int,
+    message: str,
+    preflight_fn: Callable[[Path, str, str, dict[str, Any]], dict[str, Any]],
+    dispatch_fn: Callable[[Path, str, str, str, dict[str, Any], list[IssueRecord]], dict[str, Any]],
+) -> dict[str, Any]:
+    """Append a user message to an issue's convo history, set pending_replies, and kick the owning agent."""
+    if not is_initialized(repo_root):
+        raise MunchkinError("Munchkin is not initialized in this repository.")
+    clean_msg = str(message or "").strip()
+    if not clean_msg:
+        raise MunchkinError("Message must not be empty.")
+
+    with _locked_state(repo_root) as st:
+        _reconcile_state_dict(repo_root, st)
+        rec = get_issue(repo_root, issue_id)
+        pf = preflight_fn(repo_root, rec.agent, rec.convo_id, st)
+        if not pf.get("ok"):
+            return {
+                "ok": False,
+                "rolled_back": True,
+                "issue_id": issue_id,
+                "agent": rec.agent,
+                "convo_id": rec.convo_id,
+                "error": pf.get("error", "Preflight failed"),
+            }
+        cpath = consult_path(repo_root, issue_id)
+        cpath_existed = cpath.is_file()
+        prev_size = cpath.stat().st_size if cpath_existed else 0
+        had_pending = str(rec.id) in (st.get("pending_replies") or {})
+        append_history(repo_root, issue_id, "user", clean_msg, role="user")
+        expected_size = cpath.stat().st_size if cpath.is_file() else 0
+        st.setdefault("pending_replies", {})[str(rec.id)] = True
+        st.setdefault("stop_retries", {}).pop(session_key(rec.agent, rec.convo_id), None)
+
+    title = str(rec.data.get("title") or "")
+    prompt = (
+        f"Munchkin message regarding Issue #{rec.id} ({title}, bucket: {rec.bucket}):\n\n"
+        f"{clean_msg}\n\n"
+        f"Reply to the user and log your concise reply to this issue's history via "
+        f"munchkin_log_reply(issue_id={rec.id}, message=...)."
+    )
+    res = dispatch_fn(repo_root, rec.agent, rec.convo_id, prompt, pf, [rec])
+    rolled_back = False
+    if not res.get("ok"):
+        with _locked_state(repo_root) as st:
+            if cpath.is_file() and cpath.stat().st_size == expected_size:
+                if cpath_existed:
+                    with cpath.open("rb+") as fh:
+                        fh.truncate(prev_size)
+                else:
+                    cpath.unlink(missing_ok=True)
+                if not had_pending:
+                    st.get("pending_replies", {}).pop(str(rec.id), None)
+                rolled_back = True
+    return {
+        "ok": bool(res.get("ok")),
+        "rolled_back": rolled_back,
+        "issue_id": issue_id,
+        "agent": rec.agent,
+        "convo_id": rec.convo_id,
+        "history": read_history(repo_root, issue_id),
+        **res,
+    }
+
+
+def log_reply(
+    repo_root: Path,
+    issue_id: int,
+    agent: str,
+    convo_id: str,
+    message: str,
+    user_message: str | None = None,
+) -> dict[str, Any]:
+    """Append an agent reply (and optional terminal user_message) to `.munchkin/consults/<id>.convo.txt`."""
+    clean_msg = str(message or "").strip()
+    if not clean_msg:
+        raise MunchkinError("Reply message must not be empty.")
+    with _locked_state(repo_root) as st:
+        get_issue(repo_root, issue_id)
+        if user_message and str(user_message).strip():
+            append_history(repo_root, issue_id, "user", str(user_message).strip(), role="user")
+        append_history(repo_root, issue_id, f"{agent} ({convo_id[:8]})", clean_msg, role="agent")
+        st.get("pending_replies", {}).pop(str(issue_id), None)
+        st.get("stop_retries", {}).pop(session_key(agent, convo_id), None)
+    return {
+        "ok": True,
+        "issue_id": issue_id,
+        "history_file": str(consult_path(repo_root, issue_id)),
+        "history": read_history(repo_root, issue_id),
     }
 
 
@@ -1467,12 +1795,13 @@ def kick_message(
                 "convo_id": resolved_convo,
                 "error": pf.get("error", "Preflight failed"),
             }
+        st.setdefault("pending_issue_prompts", {})[session_key(agent, resolved_convo)] = clean_msg
 
     prompt = (
         "Munchkin new issue request from user:\n\n"
         f"{clean_msg}\n\n"
         "Investigate this request and spec out the issue using munchkin_create_issue "
-        "(with a clear title, issue_summary, and proposed_fix). "
+        "(with a clear title, issue_summary, proposed_fix, and user_message set to the user's request above). "
         "Do not edit project files until the user stages the issue."
     )
     res = dispatch_fn(repo_root, agent, resolved_convo, prompt, pf, [])

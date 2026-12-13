@@ -152,6 +152,10 @@ function M.ensure_watcher(repo_root)
       if vim.fn.getcmdwintype() == "" then
         pcall(vim.cmd, "checktime")
       end
+      local ok_b, board_mod = pcall(require, "munchkin.board")
+      if ok_b and type(board_mod._on_fs_change) == "function" then
+        board_mod._on_fs_change()
+      end
     end))
   end)
   if ok then

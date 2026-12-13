@@ -18,6 +18,7 @@ from . import hooks, mcp_server, store, transport
 
 CLI_SUBCOMMANDS = (
     "init",
+    "restart",
     "pause",
     "resume",
     "clear",
@@ -31,6 +32,7 @@ CLI_SUBCOMMANDS = (
     "transfer",
     "apply",
     "kick",
+    "chat",
     "hook",
     "mcp",
 )
@@ -67,6 +69,10 @@ def main(argv: list[str] | None = None) -> int:
     p_init = sub.add_parser("init")
     p_init.add_argument("--repo", default=".")
 
+    p_restart = sub.add_parser("restart")
+    p_restart.add_argument("--repo", default=".")
+    p_restart.add_argument("--hard", action="store_true")
+
     p_pause = sub.add_parser("pause")
     p_pause.add_argument("--repo", default=".")
     p_pause.add_argument("target", nargs="?", default=None)
@@ -95,6 +101,7 @@ def main(argv: list[str] | None = None) -> int:
     p_create.add_argument("--title", required=True)
     p_create.add_argument("--summary", required=True)
     p_create.add_argument("--fix", required=True)
+    p_create.add_argument("--user-message", default=None)
 
     p_stage = sub.add_parser("stage")
     p_stage.add_argument("--repo", default=".")
@@ -131,6 +138,11 @@ def main(argv: list[str] | None = None) -> int:
     p_kick.add_argument("--convo", required=True)
     p_kick.add_argument("--message", required=True)
 
+    p_chat = sub.add_parser("chat")
+    p_chat.add_argument("--repo", default=".")
+    p_chat.add_argument("--id", type=int, required=True)
+    p_chat.add_argument("--message", required=True)
+
     p_hook = sub.add_parser("hook")
     p_hook.add_argument("event")
 
@@ -155,6 +167,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.cmd == "init":
             return _emit(store.init_env(repo_root, _munchkin_root()))
+        if args.cmd == "restart":
+            return _emit(store.restart_env(repo_root, _munchkin_root(), hard=bool(args.hard)))
         if args.cmd == "pause":
             return _emit(store.pause_env(repo_root, args.target))
         if args.cmd == "resume":
@@ -174,6 +188,7 @@ def main(argv: list[str] | None = None) -> int:
                 title=args.title,
                 issue_summary=args.summary,
                 proposed_fix=args.fix,
+                user_message=args.user_message,
             )
             return _emit({"ok": True, "issue": rec.summary_dict()})
         if args.cmd == "stage":
@@ -209,6 +224,15 @@ def main(argv: list[str] | None = None) -> int:
                 repo_root,
                 args.agent,
                 args.convo,
+                args.message,
+                transport.preflight_target,
+                transport.dispatch_target,
+            )
+            return _emit(res, 0 if res.get("ok") else 1)
+        if args.cmd == "chat":
+            res = store.chat_issue(
+                repo_root,
+                args.id,
                 args.message,
                 transport.preflight_target,
                 transport.dispatch_target,

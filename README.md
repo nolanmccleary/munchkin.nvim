@@ -7,6 +7,7 @@ See [PROTOCOL.md](PROTOCOL.md) for the complete specification and [AGENTS.md](AG
 ## Commands
 
 - `:MunchkinInit` — Initialize `.munchkin/`, `.agents/plugins/munchkin/`, and `.git/info/exclude`.
+- `:MunchkinRestart[!]` — Refresh `.agents/plugins/munchkin/`, hot-reload running MCP server(s) in-place (with `notifications/tools/list_changed`, or `SIGTERM` with `!`), and restart the Neovim watcher.
 - `:MunchkinStage [-all | <id...>]` — Pre-flight check target convos, move `issues/` → `staged/`, and kick agents.
 - `:MunchkinProcess [-all | <id...>]` — Kick `staged/` issues whose `staging_comments` changed since last run (flags `fixed: true` without moving).
 - `:MunchkinApprove [-all | <id...>]` — Mark `fixed: true` and move `staged/` → `fixed/`.
@@ -16,7 +17,7 @@ See [PROTOCOL.md](PROTOCOL.md) for the complete specification and [AGENTS.md](AG
 - `:MunchkinClear[!]` — Destroy Munchkin state and plugin bundle cleanly (without deleting user `AGENTS.md` or user hooks).
 - `:MunchkinStatus` — Show environment state, live sessions, and issue counts.
 - `:MunchkinIssue` — Open the interactive floating issue composer (select a known agent session with `<Space>`, write a description, and press `<CR>` to kick it to the agent to investigate and spec via `munchkin_create_issue`).
-- `:MunchkinIssues [pending|staged|fixed]` — Open the two-pane interactive issue UI (LHS column switcher `<Left>`/`<Right>`, RHS rendered card with circular `[ ] Stage`/`Approve`/`Re-stage`, `Comments`, and `[ ] Drop` boxes, `<Space>` toggle, `<CR>` enter card, `c` batched submit).
+- `:MunchkinIssues [pending|staged|fixed]` — Open the two-pane interactive issue UI (LHS columns via `<Left>`/`<Right>`, `<Space>` dropdown with `[ ] Stage`/`Approve`/`Re-stage` + `Convo history`, `<CR>` on issue opens RHS card, `<CR>` on `Convo history` opens scrollable interactive issue chat thread, `c` batched submit).
 - `:MunchkinBoard` — Alias for `:MunchkinIssues`.
 - `:MunchkinDiff [id]` — Open a working-tree `git diff` scratch buffer on the RHS scoped to an issue's `files_touched`.
 
@@ -42,7 +43,7 @@ require("munchkin").setup({
 ## MCP Tools & Lifecycle Hooks
 
 MCP tools exposed via `.agents/plugins/munchkin/mcp_config.json`:
-- `munchkin_create_issue`, `munchkin_list_issues`, `munchkin_search_issues`, `munchkin_get_issue`, `munchkin_update_staging`, `munchkin_sync_comments`, `munchkin_mark_fixed`, `munchkin_drop_issue`, `munchkin_ask_agent`, `munchkin_reply_consult`.
+- `munchkin_create_issue`, `munchkin_list_issues`, `munchkin_search_issues`, `munchkin_get_issue`, `munchkin_update_staging`, `munchkin_sync_comments`, `munchkin_mark_fixed`, `munchkin_drop_issue`, `munchkin_ask_agent`, `munchkin_reply_consult`, `munchkin_log_reply`.
 
 Hook events enforced via `.agents/plugins/munchkin/hooks.json`:
 - `SessionStart`, `PreToolUse`, `PostToolUse`, `PreInvocation`, `Stop`.

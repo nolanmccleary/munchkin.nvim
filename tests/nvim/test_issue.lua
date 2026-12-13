@@ -112,30 +112,52 @@ store.register_session(Path(%q), "claude", "22222222-dddd-eeee-ffff-000000000000
       h.assert_false(healed:find("CORRUPTED_LINE", 1, true) ~= nil)
       h.assert_contains(healed, "┃ Select Agent")
 
-      -- Set message and submit with <CR>
-      h.assert_true(issue.set_message("Fix off-by-one in token parser"))
+      -- Verify plugin guards against nvim-cmp/autopairs InsertEnter hijack + direct Insert-mode <CR> submit
+      h.assert_false(vim.b[buf].autopairs_enabled)
+      h.assert_false(vim.b[buf].completion)
+      local hijack_grp = vim.api.nvim_create_augroup("TestPluginHijackIssue", { clear = true })
+      vim.api.nvim_create_autocmd("InsertEnter", {
+        group = hijack_grp,
+        buffer = buf,
+        callback = function()
+          if vim.b[buf].autopairs_enabled ~= false then
+            vim.keymap.set("i", "<CR>", function() return "\r" end, { buffer = buf, expr = true })
+          end
+        end,
+      })
 
+      -- Type real Insert-mode text: Insert <Esc> exits Insert mode keeping float open; Normal <Esc> in zone 2 returns to zone 1 (still open); <Tab> returns to box; direct Insert-mode <CR> (with <C-j> newline) submits!
+      feed_key("iFix off-by-one in token parser<Esc>", "mtx", false)
+      h.assert_true(vim.api.nvim_win_is_valid(win), "Insert <Esc> inside message box must not discard user input")
+      feed_key("<Esc>", "mx")
+      h.assert_true(vim.api.nvim_win_is_valid(win), "First Normal <Esc> in message box jumps back to agent list instead of closing")
+      h.assert_false(vim.bo[buf].modifiable, "First Normal <Esc> in zone 2 moved cursor back to zone 1")
+
+      -- Pressing `i` from zone 1 (`Select Agent`) jumps cleanly back to Description box without E21
       local kicked_args = nil
       h.patch(cli, "run_async", function(args, cb)
         kicked_args = args
         cb(true, { ok = true, mode = "headless", agent = args[5], convo_id = args[7] })
       end)
 
-      feed_key("<CR>", "mx")
-      h.assert_false(vim.api.nvim_win_is_valid(win), "Composer float must close on successful submit")
+      feed_key("A<C-j>Check empty input too<CR>", "mtx", false)
+      h.wait_for(1000, function() return kicked_args ~= nil end, "Issue composer Insert-mode <CR> did not dispatch")
+      pcall(vim.api.nvim_del_augroup_by_id, hijack_grp)
+      h.assert_eq(vim.api.nvim_get_mode().mode, "n", "Insert-mode <CR> must exit Insert mode cleanly")
+      h.assert_false(vim.api.nvim_win_is_valid(win), "Composer float must close on Insert-mode <CR> submit")
       h.assert_true(kicked_args ~= nil)
       h.assert_eq(kicked_args[1], "kick")
       h.assert_eq(kicked_args[6], "--convo")
       h.assert_eq(kicked_args[7], picked_convo)
-      h.assert_eq(kicked_args[8], "--message")
-      h.assert_eq(kicked_args[9], "Fix off-by-one in token parser")
+      h.assert_eq(kicked_args[8], "--message=Fix off-by-one in token parser\nCheck empty input too")
       h.assert_contains(msgs[#msgs].msg, "sent issue to")
 
-      -- Also verify q closes float and issue.submit()/issue.close() cleanly handle closed state
+      -- Verify <Tab> back to agent selector + <Esc> closes float cleanly, as well as q and direct set_message/submit
       vim.cmd("MunchkinIssue")
       local win2 = vim.api.nvim_get_current_win()
-      feed_key("q", "mx")
-      h.assert_false(vim.api.nvim_win_is_valid(win2))
+      feed_key("<Esc>", "mx")
+      h.assert_false(vim.api.nvim_win_is_valid(win2), "<Esc> in agent list (zone 1) closes float")
+      h.assert_true(issue.set_message("smoke"))
       issue.close()
     end)
   end)

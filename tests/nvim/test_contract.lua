@@ -13,6 +13,7 @@ return function(T)
     MunchkinPause = true,
     MunchkinProcess = true,
     MunchkinReopen = true,
+    MunchkinRestart = true,
     MunchkinResume = true,
     MunchkinStage = true,
     MunchkinStatus = true,

@@ -455,6 +455,7 @@ def dispatch_target(
                         "mcp(munchkin_munchkin/munchkin_update_staging)",
                         "mcp(munchkin_munchkin/munchkin_sync_comments)",
                         "mcp(munchkin_munchkin/munchkin_reply_consult)",
+                        "mcp(munchkin_munchkin/munchkin_log_reply)",
                     ]
                 }
             }

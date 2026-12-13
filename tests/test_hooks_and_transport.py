@@ -158,6 +158,27 @@ class TestHooksAndTransport(unittest.TestCase):
         self.assertIn("injectSteps", pre_inv)
         self.assertIn("Check pool.py", pre_inv["injectSteps"][0]["systemMessage"]["systemMessage"])
 
+    def test_stop_blocks_pending_reply_on_pending_issue_until_log_reply(self):
+        base = {"workspacePaths": [str(self.repo)], "conversationId": "c1", "cwd": str(self.repo)}
+        rec = store.create_issue(self.repo, "agy", "c1", "Question on pending", "Summary", "Fix")
+        # User kicks chat message on an un-staged (issues/) issue
+        res = store.chat_issue(
+            self.repo,
+            rec.id,
+            "Can we fix this without breaking backward compat?",
+            lambda *a: {"ok": True, "mode": "headless"},
+            lambda *a: {"ok": True, "mode": "headless"},
+        )
+        self.assertTrue(res["ok"])
+        stop1 = hooks.handle_hook("Stop", base)
+        self.assertEqual(stop1["decision"], "continue")
+        self.assertIn("munchkin_log_reply", stop1["reason"])
+
+        # Logging reply unblocks Stop immediately
+        store.log_reply(self.repo, rec.id, "agy", "c1", "Yes, keeping the old flag as default.")
+        stop2 = hooks.handle_hook("Stop", base)
+        self.assertEqual(stop2["decision"], "allow")
+
     def test_call_mcp_tool_wrapper_overwrite_and_force_ask(self):
         store.register_session(self.repo, "agy", "root-1", run_state="idle")
         base = {

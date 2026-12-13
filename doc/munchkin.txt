@@ -58,6 +58,11 @@ and local AI coding agents (starting with Antigravity `agy`).
                                                               *:MunchkinClear*
 :MunchkinClear[!]       Destroy `.munchkin/` and plugin artifacts cleanly.
 
+                                                            *:MunchkinRestart*
+:MunchkinRestart[!]     Refresh `.agents/plugins/munchkin/`, hot-reload any
+                        running MCP server(s) in-place (or `SIGTERM` with `!`),
+                        and restart the Neovim filesystem watcher.
+
                                                              *:MunchkinStatus*
 :MunchkinStatus         Display initialization state, counts, and sessions.
 
@@ -70,9 +75,10 @@ and local AI coding agents (starting with Antigravity `agy`).
                                                              *:MunchkinIssues*
 :MunchkinIssues [tab]   Open the two-pane interactive issue UI (LHS columns
                         `pending`/`staged`/`fixed` via `<Left>`/`<Right>`,
-                        RHS rendered card with `[ ] Stage`/`Approve`/`Re-stage`,
-                        `Comments`, `[ ] Drop`, circular cursor lock, and
-                        `c` batched submit; `<CR>` enters the RHS card).
+                        `<Space>` dropdown with `[ ] Stage`/`Approve`/`Re-stage`
+                        + `Convo history`, RHS rendered card & interactive chat
+                        history pane, `c` batched submit; `<CR>` enters card or
+                        selected dropdown item).
 
                                                               *:MunchkinBoard*
 :MunchkinBoard          Alias for `:MunchkinIssues`.
@@ -112,6 +118,7 @@ Local stdio MCP tools exposed to agents:
   - `munchkin_drop_issue`
   - `munchkin_ask_agent`
   - `munchkin_reply_consult`
+  - `munchkin_log_reply`
 
 Antigravity (`agy`) hook events enforced via `hooks.json`:
   - `SessionStart`

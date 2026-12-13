@@ -1,0 +1,100 @@
+*munchkin.txt*  Neovim + local AI coding agent issue staging workflow
+
+==============================================================================
+CONTENTS                                                   *munchkin-contents*
+
+  1. Introduction ..................................... |munchkin-intro|
+  2. Commands ......................................... |munchkin-commands|
+  3. Configuration .................................... |munchkin-config|
+  4. MCP Tools & Hooks ................................ |munchkin-mcp|
+  5. Health Check ..................................... |munchkin-health|
+
+==============================================================================
+1. INTRODUCTION                                               *munchkin-intro*
+
+Munchkin coordinates structured issue YAMLs under `.munchkin/` between Neovim
+and local AI coding agents (starting with Antigravity `agy`).
+
+==============================================================================
+2. COMMANDS                                                *munchkin-commands*
+
+                                                               *:MunchkinInit*
+:MunchkinInit           Initialize `.munchkin/`, `.agents/plugins/munchkin/`,
+                        and local-only `.git/info/exclude` entries.
+
+                                                              *:MunchkinStage*
+:MunchkinStage [-all | {id}...]
+                        Pre-flight check targets, move `issues/` -> `staged/`,
+                        and dispatch batched kicks per `(agent, convo_id)`.
+                        Defaults to current buffer issue ID when inside YAML.
+
+                                                            *:MunchkinProcess*
+:MunchkinProcess [-all | {id}...]
+                        Kick `staged/` issues whose `staging_comments` changed
+                        since the last run. Flags `fixed: true` without moving.
+
+                                                            *:MunchkinApprove*
+:MunchkinApprove [-all | {id}...]
+                        Set `fixed: true` and move `staged/` -> `fixed/`.
+
+                                                             *:MunchkinReopen*
+:MunchkinReopen {id}... Set `fixed: false` and move `fixed/` -> `staged/`.
+
+                                                           *:MunchkinTransfer*
+:MunchkinTransfer {id} {agent} {convo_id}
+                        Reassign issue ownership preserving bucket and
+                        appending to `ownership_history`.
+
+                                                              *:MunchkinPause*
+:MunchkinPause          Pause Munchkin hook enforcement.
+
+                                                             *:MunchkinResume*
+:MunchkinResume         Resume Munchkin hook enforcement.
+
+                                                              *:MunchkinClear*
+:MunchkinClear[!]       Destroy `.munchkin/` and plugin artifacts cleanly.
+
+                                                             *:MunchkinStatus*
+:MunchkinStatus         Display initialization state, counts, and sessions.
+
+                                                             *:MunchkinIssues*
+:MunchkinIssues [bucket]
+                        Populate the quickfix list with `.munchkin/` YAMLs.
+
+==============================================================================
+3. CONFIGURATION                                             *munchkin-config*
+
+Pass options to `require("munchkin").setup(opts)`:
+
+  `python_cmd` (string, default `"python3"`): Python >= 3.10 executable.
+  `auto_init`  (boolean, default `false`): Auto-initialize on startup.
+  `watch`      (boolean, default `true`): Watch `.munchkin/` for live reloads.
+
+==============================================================================
+4. MCP TOOLS & HOOKS                                            *munchkin-mcp*
+
+Local stdio MCP tools exposed to agents:
+  - `munchkin_create_issue`
+  - `munchkin_list_issues`
+  - `munchkin_search_issues`
+  - `munchkin_get_issue`
+  - `munchkin_update_staging`
+  - `munchkin_sync_comments`
+  - `munchkin_mark_fixed`
+  - `munchkin_ask_agent`
+  - `munchkin_reply_consult`
+
+Antigravity (`agy`) hook events enforced via `hooks.json`:
+  - `SessionStart`
+  - `PreToolUse`
+  - `PostToolUse`
+  - `PreInvocation`
+  - `Stop`
+
+==============================================================================
+5. HEALTH CHECK                                              *munchkin-health*
+
+Run `:checkhealth munchkin` to verify Neovim, Python >= 3.10, `agy`, terminal
+adapters (`tmux`, `kitten`, `wezterm`), and `.munchkin/` status.
+
+vim:tw=78:ts=8:ft=help:norl:

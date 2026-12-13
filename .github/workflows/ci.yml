@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  test:
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.10"
+            nvim-version: v0.10.4
+          - os: ubuntu-latest
+            python-version: "3.12"
+            nvim-version: stable
+          - os: macos-latest
+            python-version: "3.10"
+            nvim-version: stable
+          - os: macos-latest
+            python-version: "3.12"
+            nvim-version: stable
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: rhysd/action-setup-vim@v1
+        with:
+          neovim: true
+          version: ${{ matrix.nvim-version }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Log toolchain paths and versions
+        run: |
+          nvim --version | head -n 2
+          which python python3 || true
+          python -V && python3 -V
+
+      - name: Run static checks and helptags validation
+        run: python tests/ci/check_static.py
+
+      - name: Run Python unit, fuzz, and contract suite
+        run: python -W default tests/ci/run_py.py
+
+      - name: Run headless Neovim and Lua fuzz suites
+        run: bash tests/ci/run_nvim.sh

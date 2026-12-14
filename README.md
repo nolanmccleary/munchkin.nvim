@@ -5,7 +5,7 @@
 <h1 align="center">munchkin</h1>
 
 <p align="center">
-  Stop herding AI coding agents across five terminal tabs and while cleaning up diffs you never asked for.
+  Stop herding AI coding agents across five terminal tabs while cleaning up diffs you never asked for.
 </p>
 
 ---

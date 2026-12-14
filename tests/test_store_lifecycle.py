@@ -553,6 +553,36 @@ class TestStoreLifecycle(unittest.TestCase):
         self.assertTrue(res_clear["ok"])
         self.assertFalse(store.munchkin_dir(self.repo).exists())
 
+    def test_prompt_batch_updates_bucket_chat_and_consult_context(self):
+        store.register_session(self.repo, "agy", "c-p1", terminal="tmux", window_id="%1", run_state="idle")
+        store.register_session(self.repo, "agy", "c-p2", terminal="tmux", window_id="%2", run_state="idle")
+        r0 = store.create_issue(self.repo, "agy", "c-p1", "Unstaged chat", "S0", "F0")
+        r1 = store.create_issue(self.repo, "agy", "c-p1", "Second issue", "S1", "F1")
+        ok_pf = lambda *a: {"ok": True, "mode": "tmux"}
+        prompts: list[str] = []
+        ok_dp = lambda r, ag, cv, prompt, pf, recs: (prompts.append(prompt) or {"ok": True, "mode": "tmux"})
+
+        # Unstaged issue chat explicitly forbids editing project files
+        store.chat_issue(self.repo, r0.id, "Why did this happen?", ok_pf, ok_dp)
+        self.assertIn("do NOT edit project files", prompts[-1])
+        self.assertIn("munchkin_log_reply", prompts[-1])
+
+        # Multi-issue stage prompt instructs single batched updates=[...] call
+        store.stage_issues(self.repo, [r0.id, r1.id], False, ok_pf, ok_dp)
+        self.assertIn("updates=[", prompts[-1])
+        self.assertNotIn("Sum", prompts[-1])
+
+        # Staged issue chat allows either Q&A log_reply or code-change update_staging
+        store.chat_issue(self.repo, r0.id, "Please handle None too", ok_pf, ok_dp)
+        self.assertIn("munchkin_update_staging", prompts[-1])
+        self.assertIn("munchkin_log_reply", prompts[-1])
+
+        # ask_agent avoids raw .munchkin path leak and specifies responder_agent/responder_convo_id
+        store.ask_agent(self.repo, r0.id, "agy", "c-p1", "agy", "c-p2", "Check interface?", ok_pf, ok_dp)
+        self.assertNotIn(".munchkin/", prompts[-1])
+        self.assertIn("munchkin_get_issue", prompts[-1])
+        self.assertIn("responder_convo_id='c-p2'", prompts[-1])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from munchkin import hooks, mcp_server, store, transport
+from munchkin import hooks, mcp_server, plugin_gen, store, transport
 
 
 class TestHooksAndTransport(unittest.TestCase):
@@ -604,6 +604,22 @@ class TestHooksAndTransport(unittest.TestCase):
         self.assertFalse(dp["ok"])
         self.assertIn("timed out", dp["error"].lower())
         self.assertIn("partial-out", Path(dp["log_file"]).read_text(encoding="utf-8"))
+
+        # Token budget & MCP-only discipline interlocks on always-loaded prompt surfaces
+        self.assertLess(len(plugin_gen.AGENTS_RULES_CONTENT), 2000)
+        compact_tools = json.dumps(mcp_server.TOOLS, separators=(",", ":"))
+        self.assertLess(len(compact_tools), 6500)
+
+        # PreInvocation consult inbox systemMessage omits internal .munchkin/ paths
+        store.register_session(self.repo, "agy", "c-in1", terminal="tmux", window_id="%11", run_state="running")
+        store.register_session(self.repo, "agy", "c-in2", terminal="tmux", window_id="%12", run_state="idle")
+        rec_in = store.create_issue(self.repo, "agy", "c-in1", "Inbox path check", "S", "F")
+        store.reply_consult(self.repo, rec_in.id, "agy", "c-in2", "agy", "c-in1", "Looks clean", lambda *a: {"ok": True, "mode": "tmux"}, lambda *a: {"ok": True})
+        pre_inv = hooks.handle_hook("PreInvocation", {"workspacePaths": [str(self.repo)], "conversationId": "c-in1", "invocationNum": 1})
+        sys_msg = pre_inv["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("Looks clean", sys_msg)
+        self.assertNotIn(".munchkin/", sys_msg)
+        self.assertIn("munchkin_get_issue", sys_msg)
 
 
 if __name__ == "__main__":

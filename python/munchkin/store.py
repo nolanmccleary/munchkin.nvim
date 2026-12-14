@@ -36,11 +36,24 @@ _MCP_CMD_RE = re.compile(r"\bmunchkin\.cli\s+mcp(?:\s|$)")
 _MCP_REPO_RE = re.compile(r"--repo(?:\s+|=)(.+)$")
 _HISTORY_HDR_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2})\] (.+?):\s*$")
 _LEGACY_CONSULT_RE = re.compile(r"^([A-Za-z0-9_-]+ \([^)]+\)): (.*)$")
-_UPDATE_STAGING_HINT = (
-    'After implementing changes, call munchkin_update_staging '
-    '(in agy: call_mcp_tool with ServerName="munchkin_munchkin", ToolName="munchkin_update_staging") '
-    'for each issue with your staging summary and files_touched.'
-)
+def _indent_block(text: str, prefix: str = "  ") -> str:
+    return f"\n{prefix}".join(str(text or "").strip().splitlines())
+
+
+def _update_staging_hint(count: int) -> str:
+    if count >= 2:
+        return (
+            "When done, update all issues in one call via "
+            'munchkin_update_staging(updates=[{"issue_id": ..., "staging": ..., "files_touched": [...]}, ...]) '
+            "with concise changes/verification and exact per-issue repo-relative files_touched."
+        )
+    return (
+        "When done, call munchkin_update_staging(issue_id=..., staging=..., files_touched=[...]) "
+        "with a concise summary of changes/verification and exact repo-relative files_touched."
+    )
+
+
+_UPDATE_STAGING_HINT = _update_staging_hint(1)
 
 
 class MunchkinError(RuntimeError):
@@ -973,25 +986,35 @@ def _build_stage_prompt(
 ) -> str:
     lines = ["Munchkin :MunchkinStage — work the following staged issue(s):"]
     comments_map = comments_by_id or {}
+    need_ctx_cue = False
     for rec, reassigned in items:
         title = str(rec.data.get("title", ""))
         comment = str(comments_map.get(rec.id, "")).strip()
         if reassigned:
+            need_ctx_cue = True
+            sum_blk = _indent_block(rec.data.get("issue_summary", ""), "    ")
+            fix_blk = _indent_block(rec.data.get("proposed_fix", ""), "    ")
             lines.append(
                 f"\n- Issue #{rec.id} ({title}) [reassigned from {_prev_owner(rec)}]:\n"
-                f"  issue_summary: {str(rec.data.get('issue_summary', '')).strip()}\n"
-                f"  proposed_fix: {str(rec.data.get('proposed_fix', '')).strip()}"
+                f"  issue_summary:\n    {sum_blk}\n"
+                f"  proposed_fix:\n    {fix_blk}"
             )
         else:
+            need_ctx_cue = True
             lines.append(f"- Issue #{rec.id}: {title}")
         if comment:
-            lines.append(f"  user_comment:\n  {comment}")
-    lines.append(f"\n{_UPDATE_STAGING_HINT}")
+            cmt_blk = _indent_block(comment, "    ")
+            lines.append(f"  user_comment:\n    {cmt_blk}")
+    if need_ctx_cue:
+        lines.append("\nIf an issue's latest spec or convo history isn't in context (or was interrogated), call munchkin_get_issue(issue_id=...) first.")
+    lines.append(f"\n{_update_staging_hint(len(items))}")
     return "\n".join(lines)
 
 
 def _build_batch_prompt(actions: list[dict[str, Any]]) -> str:
     lines = ["Munchkin batch dispatch — work the following issue(s):"]
+    has_restage = False
+    has_comment = False
     for item in actions:
         kind = item["kind"]
         rec: IssueRecord = item["rec"]
@@ -999,34 +1022,46 @@ def _build_batch_prompt(actions: list[dict[str, Any]]) -> str:
         title = str(rec.data.get("title", ""))
         if kind == "stage":
             if item.get("reassigned"):
+                sum_blk = _indent_block(rec.data.get("issue_summary", ""), "    ")
+                fix_blk = _indent_block(rec.data.get("proposed_fix", ""), "    ")
                 lines.append(
                     f"\n- Issue #{rec.id} ({title}) [stage, reassigned from {_prev_owner(rec)}]:\n"
-                    f"  issue_summary: {str(rec.data.get('issue_summary', '')).strip()}\n"
-                    f"  proposed_fix: {str(rec.data.get('proposed_fix', '')).strip()}"
+                    f"  issue_summary:\n    {sum_blk}\n"
+                    f"  proposed_fix:\n    {fix_blk}"
                 )
             else:
                 lines.append(f"\n- Issue #{rec.id}: {title} [stage]")
             if comment:
-                lines.append(f"  user_comment:\n  {comment}")
+                cmt_blk = _indent_block(comment, "    ")
+                lines.append(f"  user_comment:\n    {cmt_blk}")
         elif kind == "restage":
+            has_restage = True
             lines.append(f"\n- Issue #{rec.id} ({title}) [re-staged from fixed/]:")
             if comment:
-                lines.append(f"  user_comment:\n  {comment}")
+                cmt_blk = _indent_block(comment, "    ")
+                lines.append(f"  user_comment:\n    {cmt_blk}")
         elif kind == "comment":
-            lines.append(f"\n- Issue #{rec.id} ({title}) [review comment]:\n  staging_comments:\n  {comment}")
-    lines.append(f"\n{_UPDATE_STAGING_HINT}")
+            has_comment = True
+            cmt_blk = _indent_block(comment or "(cleared)", "    ")
+            lines.append(f"\n- Issue #{rec.id} ({title}) [review comment]:\n  staging_comments:\n    {cmt_blk}")
+    notes: list[str] = ["Call munchkin_get_issue(issue_id=...) first if an issue's latest spec or history isn't in context."]
+    if has_restage:
+        notes.append("For [re-staged from fixed/] items, re-verify/rework against current code and any user_comment.")
+    if has_comment:
+        notes.append("For [review comment] items, address only the requested feedback cleanly.")
+    lines.append("\n" + " ".join(notes))
+    lines.append(f"\n{_update_staging_hint(len(actions))}")
     return "\n".join(lines)
 
 
 def _build_process_prompt(records: list[IssueRecord]) -> str:
     lines = ["Munchkin :MunchkinProcess — address updated staging_comments on:"]
     for rec in records:
-        comments = str(rec.data.get("staging_comments", "")).strip()
-        lines.append(f"\n- Issue #{rec.id} ({rec.data.get('title', '')}):\n  staging_comments:\n  {comments}")
-    lines.append(
-        '\nAfter updating the implementation, call munchkin_update_staging '
-        '(in agy: call_mcp_tool with ServerName="munchkin_munchkin", ToolName="munchkin_update_staging") for each issue.'
-    )
+        comments = str(rec.data.get("staging_comments", "")).strip() or "(cleared)"
+        cmt_blk = _indent_block(comments, "    ")
+        lines.append(f"\n- Issue #{rec.id} ({rec.data.get('title', '')}):\n  staging_comments:\n    {cmt_blk}")
+    lines.append("\nAddress only the requested feedback cleanly (call munchkin_get_issue(issue_id=...) first if prior context isn't in memory).")
+    lines.append(f"\n{_update_staging_hint(len(records))}")
     return "\n".join(lines)
 
 
@@ -1840,10 +1875,12 @@ def ask_agent(
             awaits.append(str(iid))
 
     prompt = (
-        f"Munchkin consult for Issue #{iid} ({rec.data.get('title', '')}) "
-        f"from {c_agent}/{c_convo}:\n\n{clean_q}\n\n"
-        f"Transcript: {cpath}\nWhen ready, call munchkin_reply_consult(issue_id={iid}, "
-        f"reply_to_agent='{c_agent}', reply_to_convo_id='{c_convo}', answer=...)."
+        f"Munchkin consult for Issue #{iid} ({rec.data.get('title', '')}) from {c_agent}/{c_convo}:\n\n"
+        f"{clean_q}\n\n"
+        f"Call munchkin_get_issue(issue_id={iid}) if you need full spec or prior transcript context. "
+        "Do not edit project files for this consult; reply concisely via "
+        f"munchkin_reply_consult(issue_id={iid}, reply_to_agent='{c_agent}', reply_to_convo_id='{c_convo}', "
+        f"responder_agent='{t_agent}', responder_convo_id='{t_convo}', answer=...)."
     )
     try:
         res = dispatch_fn(repo_root, t_agent, t_convo, prompt, pf, [rec])
@@ -1930,7 +1967,9 @@ def reply_consult(
 
     prompt = (
         f"Munchkin consult reply for Issue #{iid} ({rec.data.get('title', '')}) "
-        f"from {r_agent}/{r_convo}:\n\n{clean_ans}"
+        f"from {r_agent}/{r_convo}:\n\n{clean_ans}\n\n"
+        f"Resume Issue #{iid} with this answer (call munchkin_get_issue(issue_id={iid}) if needed; "
+        "finish with munchkin_update_staging or munchkin_log_reply as appropriate)."
     )
     try:
         res = dispatch_fn(repo_root, to_agent, to_convo, prompt, pf, [rec])
@@ -2024,11 +2063,20 @@ def chat_issue(
         st.setdefault("pending_replies", {})[str(rec.id)] = True
         st.setdefault("stop_retries", {}).pop(session_key(rec.agent, rec.convo_id), None)
 
+    if rec.bucket == "staged":
+        chat_action = (
+            f"For Q&A/discussion, log your concise reply via munchkin_log_reply(issue_id={rec.id}, message=...). "
+            f"If the user asked for code changes, implement them and call munchkin_update_staging(issue_id={rec.id}, staging=..., files_touched=[...]) instead."
+        )
+    else:
+        chat_action = (
+            f"This issue is in {rec.bucket}/ — do NOT edit project files for it; "
+            f"reply concisely and log via munchkin_log_reply(issue_id={rec.id}, message=...)."
+        )
     prompt = (
         f"Munchkin message regarding Issue #{rec.id} ({rec.data.get('title') or ''}, bucket: {rec.bucket}):\n\n"
         f"{clean_msg}\n\n"
-        f"Reply to the user and log your concise reply to this issue's history via "
-        f"munchkin_log_reply(issue_id={rec.id}, message=...)."
+        f"Call munchkin_get_issue(issue_id={rec.id}) first if you need full spec or history. {chat_action}"
     )
     try:
         res = dispatch_fn(repo_root, rec.agent, rec.convo_id, prompt, pf, [rec])
@@ -2112,9 +2160,9 @@ def kick_message(
 
     prompt = (
         f"Munchkin new issue request from user:\n\n{clean_msg}\n\n"
-        "Investigate this request and spec out the issue using munchkin_create_issue "
-        "(with a clear title, issue_summary, proposed_fix, and user_message set to the user's request above). "
-        "Do not edit project files until the user stages the issue."
+        "First check relevant code/symbols (and munchkin_get_intent() if policy choices apply; do not guess). "
+        "Then spec the issue via munchkin_create_issue (crisp title, concrete issue_summary with root cause & files/symbols, "
+        "actionable proposed_fix, and user_message). Do not edit project files until staged."
     )
     try:
         res = dispatch_fn(repo_root, clean_agent, resolved_convo, prompt, pf, [])
@@ -2232,21 +2280,45 @@ def _interrogate_prompt_initial(
     focus_context: dict[str, Any] | None = None,
 ) -> str:
     n_intents = len(intent_entries)
+    intent_step = (
+        f"read active repo intent ({n_intents} entries) via munchkin_get_intent()"
+        if n_intents > 0
+        else "note .munchkin/intent.yaml is EMPTY (0 entries; skip munchkin_get_intent())"
+    )
+    q_rules = (
+        "Question craft:\n"
+        "- Never ask what code, docs/tests, issue history, or intent.yaml already answer.\n"
+        "- ONE atomic, single-axis YES/NO proposition at a time (1-2 sentences; NO 'A or B?' or compound 'A and B?'; state a positive default so YES confirms and NO rejects).\n"
+        "- Binary-search highest-leverage ambiguities first; adapt to user NOTE answers (never re-ask what a note answered); stop early once clear — never pad to the cap.\n"
+        "- End your turn silently (no chat recap) after each munchkin_interrogate_ask call."
+    )
+    obsolete_rule = (
+        f"Obsolete-intent audit: check the {n_intents} existing intent entries against current code. For any contradicted, dead, or redundant entry #k, "
+        f"ask ONE dedicated confirmation via munchkin_interrogate_ask(session_id='{sid}', question='...', obsolete_intent_id=k) phrased so YES = discard #k and NO = keep #k.\n"
+        if n_intents > 0
+        else ""
+    )
+
     if scope == "issue" and issue_rec is not None:
         title = str(issue_rec.data.get("title") or "")
-        return (
-            f"Munchkin issue interrogation [{sid}] for Issue #{issue_rec.id} "
-            f"({title}, bucket: {issue_rec.bucket}):\n\n"
-            "Goal: clarify ambiguity on this issue with sharp, adaptive YES/NO questions (1 at a time, "
-            f"hard cap {MAX_INTERROGATE_QUESTIONS} questions; stop early once clear).\n"
-            f"First inspect Issue #{issue_rec.id} via munchkin_get_issue(issue_id={issue_rec.id}) "
-            f"and active repo intent ({n_intents} entries) via munchkin_get_intent().\n"
-            "Protocol:\n"
-            f"1. Call munchkin_interrogate_ask(session_id='{sid}', question='...') with ONE concise yes/no question, "
-            "then END YOUR TURN and wait for the user's answer.\n"
-            f"2. When done (or if asked to finalize), call munchkin_interrogate_finish(session_id='{sid}', "
-            "summary='...', issue_summary='...', proposed_fix='...') to persist the Q&A and tighten the spec."
+        staging_clause = ", staging" if issue_rec.bucket == "staged" else ""
+        staging_note = (
+            "include staging only if it changed"
+            if issue_rec.bucket == "staged"
+            else "do NOT pass staging (issue is not in staged/)"
         )
+        return (
+            f"Munchkin issue interrogation [{sid}] for Issue #{issue_rec.id} ({title}, bucket: {issue_rec.bucket}):\n\n"
+            f"Goal: resolve ambiguity with high-signal YES/NO questions (max {MAX_INTERROGATE_QUESTIONS}; stop early once clear).\n"
+            f"First inspect Issue #{issue_rec.id} via munchkin_get_issue(issue_id={issue_rec.id}), read relevant project code, and {intent_step}.\n"
+            f"{q_rules}\n"
+            f"{obsolete_rule}"
+            "Protocol:\n"
+            f"1. Call munchkin_interrogate_ask(session_id='{sid}', question='...') and END YOUR TURN.\n"
+            f"2. When clear, call munchkin_interrogate_finish(session_id='{sid}', summary='...', ...) with a 1-3 sentence summary. "
+            f"Only pass issue_summary/proposed_fix{staging_clause} that actually need tightening ({staging_note}; each provided field replaces the full YAML field — preserve kept details, omit unchanged fields)."
+        )
+
     focus_block = ""
     if focus_context and focus_context.get("path"):
         fp = focus_context["path"]
@@ -2254,25 +2326,22 @@ def _interrogate_prompt_initial(
         sc_str = f"{sc}%" if sc is not None else "unassessed"
         gaps = focus_context.get("intent_gaps") or []
         gap_lines = "\n".join(f"  - {g}" for g in gaps[:8])
-        gap_section = f"\nIdentified intent gaps to resolve:\n{gap_lines}\n" if gap_lines else ""
+        gap_section = f"\nIdentified intent gaps to resolve first:\n{gap_lines}\n" if gap_lines else ""
         focus_block = (
-            f"\nFocused target from :MunchkinAssess: '{fp}' (current intent clarity: {sc_str}).\n"
-            f"Prioritize resolving ambiguity around '{fp}' and recording clarified intent in .munchkin/intent.yaml.\n"
+            f"\nFocused target from :MunchkinAssess: '{fp}' (intent clarity: {sc_str}).\n"
+            f"Read '{fp}' first, resolve its ambiguities first, and stop once settled.\n"
             f"{gap_section}"
         )
     return (
-        f"Munchkin repo-wide interrogation [{sid}] (codebase scope):\n"
-        f"{focus_block}\n"
-        "Goal: clarify architectural & behavioral intent across the repo with sharp, adaptive YES/NO "
-        f"questions (1 at a time, hard cap {MAX_INTERROGATE_QUESTIONS} questions; stop early once clear).\n"
-        f"First read the codebase and existing active intent corpus ({n_intents} entries) via munchkin_get_intent().\n"
-        "If newer code or features made any existing intent entry #k redundant or obsolete, confirm its removal "
-        f"by calling munchkin_interrogate_ask(session_id='{sid}', question='...', obsolete_intent_id=k).\n"
+        f"Munchkin repo-wide interrogation [{sid}] (codebase scope):{focus_block}\n\n"
+        f"Goal: settle architectural & behavioral intent across the repo with high-signal YES/NO questions (max {MAX_INTERROGATE_QUESTIONS}; stop early once clear).\n"
+        f"First inspect relevant codebase files and {intent_step}.\n"
+        f"{q_rules}\n"
+        f"{obsolete_rule}"
         "Protocol:\n"
-        f"1. Call munchkin_interrogate_ask(session_id='{sid}', question='...') with ONE concise yes/no question, "
-        "then END YOUR TURN and wait for the user's answer.\n"
-        f"2. When done (or if asked to finalize), call munchkin_interrogate_finish(session_id='{sid}', "
-        "summary='...', add_intents=[...], update_intents=[...], discard_intents=[...]) to update .munchkin/intent.yaml."
+        f"1. Call munchkin_interrogate_ask(session_id='{sid}', question='...') and END YOUR TURN.\n"
+        f"2. When clear, call munchkin_interrogate_finish(session_id='{sid}', summary='...', add_intents=[...], update_intents=[...], discard_intents=[...]): "
+        "write 1-3 sentence summary plus atomic, timeless normative statements with short lowercase topic slugs (prefer update_intents over duplicates; no Q&A copy; discard_intents requires YES via obsolete_intent_id)."
     )
 
 
@@ -2449,30 +2518,46 @@ def interrogate_ask(
     if cap_msg is not None:
         raise MunchkinError(cap_msg)
 
-    return {
+    out: dict[str, Any] = {
         "ok": True,
-        "session_id": session_id,
-        "status": "awaiting_user",
         "q_index": q_idx,
-        "max_questions": max_q,
         "remaining": max_q - q_idx,
-        "obsolete_intent_id": obs_id,
-        "next_step": "End your turn now and wait for the user's answer.",
+        "next_step": "End your turn silently (no chat recap); wait for user.",
     }
+    if obs_id is not None:
+        out["obsolete_intent_id"] = obs_id
+    return out
 
 
-def _wrapup_prompt(sess: dict[str, Any], reason: str) -> str:
+def _wrapup_prompt(
+    sess: dict[str, Any],
+    reason: str,
+    issue_rec: IssueRecord | None = None,
+) -> str:
     sid = sess["session_id"]
+    confirmed = [int(i) for i in (sess.get("confirmed_discards") or [])]
+    if confirmed:
+        c_list = ", ".join(f"#{i}" for i in confirmed)
+        discard_hint = f"Confirmed discards for discard_intents: {c_list}."
+    else:
+        discard_hint = "No obsolete intents were confirmed YES — leave discard_intents empty."
+
     if sess.get("scope") == "issue" and sess.get("issue_id") is not None:
+        bucket = issue_rec.bucket if issue_rec is not None else "issues"
+        fields_hint = (
+            "issue_summary/proposed_fix/staging"
+            if bucket == "staged"
+            else "issue_summary/proposed_fix (do NOT pass staging)"
+        )
         return (
             f"{reason}\n\n"
-            f"Do NOT call munchkin_interrogate_ask again. Call munchkin_interrogate_finish(session_id='{sid}', "
-            "summary='...', issue_summary='...', proposed_fix='...') now to log the Q&A and update the issue spec."
+            f"Do NOT ask more questions. Call munchkin_interrogate_finish(session_id='{sid}', summary='...', ...) now. "
+            f"Only pass {fields_hint} if changed (replaces full YAML field; omit unchanged). {discard_hint}"
         )
     return (
         f"{reason}\n\n"
-        f"Do NOT call munchkin_interrogate_ask again. Call munchkin_interrogate_finish(session_id='{sid}', "
-        "summary='...', add_intents=[...], update_intents=[...], discard_intents=[...]) now to update .munchkin/intent.yaml."
+        f"Do NOT ask more questions. Call munchkin_interrogate_finish(session_id='{sid}', summary='...', ...) now. "
+        f"Use atomic, timeless normative statements with short lowercase topic slugs (prefer update_intents over duplicates). {discard_hint}"
     )
 
 
@@ -2539,23 +2624,34 @@ def answer_interrogation(
         snap_sess = dict(sess)
 
     ans_label = "YES" if ans == "yes" else ("NO" if ans == "no" else "NOTE")
-    answer_line = f"User answered Q{q_idx}/{max_q}: {ans_label}"
+    answer_line = f"Q{q_idx}/{max_q}: {ans_label}"
     if clean_note:
         answer_line += f" — {clean_note}"
+
+    hints: list[str] = []
+    if obs_id is not None:
+        if ans == "yes":
+            hints.append(f"Intent #{obs_id} confirmed for discard.")
+        elif ans == "no":
+            hints.append(f"Intent #{obs_id} kept (do NOT pass to discard_intents).")
+        else:
+            hints.append(
+                f"Intent #{obs_id} NOT confirmed for discard (only YES unlocks discard_intents; use update_intents or ask a dedicated discard yes/no)."
+            )
+    if ans == "note":
+        hints.append("Incorporate this NOTE directly (do not re-ask what it answered).")
+
+    hint_str = " ".join(hints)
     if reached_cap:
-        prompt = _wrapup_prompt(
-            snap_sess,
-            f"Munchkin interrogation [{session_id}] — {answer_line}\nQuestion: {prev_q.get('question', '')}\n\n"
-            f"Hard cap of {max_q} questions reached.",
-        )
+        reason_hdr = f"[{session_id}] {answer_line}" + (f"\n{hint_str}" if hint_str else "") + f"\nHard cap of {max_q} reached."
+        prompt = _wrapup_prompt(snap_sess, reason_hdr, issue_rec=issue_rec)
     else:
         rem = max_q - q_idx
+        hint_line = f"{hint_str}\n" if hint_str else ""
         prompt = (
-            f"Munchkin interrogation [{session_id}] — {answer_line}\nQuestion: {prev_q.get('question', '')}\n\n"
-            f"Remaining question budget: {rem}. "
-            f"If you need further clarification, call munchkin_interrogate_ask(session_id='{session_id}', question='...') "
-            "with ONE sharp yes/no question and end your turn. "
-            f"Otherwise call munchkin_interrogate_finish(session_id='{session_id}', ...) now."
+            f"[{session_id}] {answer_line}\n"
+            f"{hint_line}"
+            f"Next ({rem} left; finish now if clear): call munchkin_interrogate_ask(session_id='{session_id}', ...) or munchkin_interrogate_finish(session_id='{session_id}', ...)."
         )
 
     recs = [issue_rec] if issue_rec is not None else []
@@ -2656,6 +2752,7 @@ def stop_interrogation(
     prompt = _wrapup_prompt(
         snap_sess,
         f"Munchkin interrogation [{session_id}] — User ended the interrogation early after {answered_count} answered question(s).",
+        issue_rec=issue_rec,
     )
     recs = [issue_rec] if issue_rec is not None else []
     try:
@@ -2873,9 +2970,25 @@ def interrogate_finish(
 
 # ── Codebase/target health assessment (:MunchkinAssess) ─────────────────────
 
-_ASSESS_SKIP_DIRS = frozenset(
-    {".git", ".munchkin", ".agents", "__pycache__", "node_modules", ".venv", "venv", "dist", "build"}
-)
+_ASSESS_SKIP_DIRS = frozenset({
+    ".git", ".munchkin", ".agents", "__pycache__", "node_modules",
+    ".venv", "venv", "dist", "build", "vendor", ".next", ".nuxt", "target",
+})
+_ASSESS_SKIP_FILENAMES = frozenset({
+    "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lockb", "bun.lock",
+    "Cargo.lock", "poetry.lock", "uv.lock", "Pipfile.lock", "Gemfile.lock",
+    "composer.lock", "Podfile.lock", "Package.resolved", "go.sum", "flake.lock",
+    ".DS_Store",
+})
+_ASSESS_SKIP_SUFFIXES = (".min.js", ".min.css", ".bundle.js", ".map", ".svg")
+
+
+def _is_non_source_asset(rel_posix: str) -> bool:
+    parts = rel_posix.split("/")
+    if any(p in _ASSESS_SKIP_DIRS for p in parts[:-1]):
+        return True
+    name = parts[-1]
+    return name in _ASSESS_SKIP_FILENAMES or name.endswith(_ASSESS_SKIP_SUFFIXES)
 
 
 def _sha256_file(path: Path) -> str:
@@ -2943,7 +3056,7 @@ def _list_repo_files(repo_root: Path, rel_target: str = ".") -> list[str]:
                 p_str = ln.strip()
                 if p_str.startswith("./"):
                     p_str = p_str[2:]
-                if not p_str or _is_excluded_rel(p_str):
+                if not p_str or _is_excluded_rel(p_str) or _is_non_source_asset(p_str):
                     continue
                 fp = root / p_str
                 if fp.is_symlink() or not fp.is_file() or _is_binary_file(fp):
@@ -2967,7 +3080,7 @@ def _list_repo_files(repo_root: Path, rel_target: str = ".") -> list[str]:
                 rel = fp.resolve().relative_to(root).as_posix()
             except ValueError:
                 continue
-            if not _is_excluded_rel(rel):
+            if not _is_excluded_rel(rel) and not _is_non_source_asset(rel):
                 rels.append(rel)
     return sorted(set(rels))
 
@@ -2983,6 +3096,13 @@ def read_assessments(repo_root: Path) -> dict[str, Any]:
     except (OSError, json.JSONDecodeError):
         pass
     return {"version": 1, "entries": {}}
+
+
+def _harmonic_mean(values: list[float]) -> float:
+    """Compute harmonic mean over non-negative scores; returns 0.0 if empty or any <= 0."""
+    if not values or any(v <= 0.0 for v in values):
+        return 0.0
+    return len(values) / sum(1.0 / v for v in values)
 
 
 def _eval_file_entry(
@@ -3027,7 +3147,7 @@ def _eval_file_entry(
 
     isc = int(ent.get("intent_score", 0))
     bsc = int(ent.get("bug_confidence", 0))
-    hsc = int(ent.get("health_score", round((isc + bsc) / 2)))
+    hsc = round(_harmonic_mean([float(isc), float(bsc)]))
     stale = bool(reasons)
     base.update({
         "assessed": True,
@@ -3066,13 +3186,15 @@ def _eval_dir_entry(
     bug_avg: int | None = None
     health_avg: int | None = None
     if assessed:
-        intent_avg = round(sum(int(fe["intent_score"]) for fe in assessed) / len(assessed))
-        bug_avg = round(sum(int(fe["bug_confidence"]) for fe in assessed) / len(assessed))
-        health_avg = round((intent_avg + bug_avg) / 2)
+        i_hm = _harmonic_mean([float(int(fe["intent_score"])) for fe in assessed])
+        b_hm = _harmonic_mean([float(int(fe["bug_confidence"])) for fe in assessed])
+        intent_avg = round(i_hm)
+        bug_avg = round(b_hm)
+        health_avg = round(_harmonic_mean([i_hm, b_hm]))
     elif direct is not None:
         intent_avg = int(direct.get("intent_score", 0))
         bug_avg = int(direct.get("bug_confidence", 0))
-        health_avg = round((intent_avg + bug_avg) / 2)
+        health_avg = round(_harmonic_mean([float(intent_avg), float(bug_avg)]))
 
     reasons: list[str] = []
     if stale_count > 0:
@@ -3242,6 +3364,7 @@ def start_assessment(
     convo_id: str,
     preflight_fn: Callable[[Path, str, str, dict[str, Any]], dict[str, Any]],
     dispatch_fn: Callable[[Path, str, str, str, dict[str, Any], list[IssueRecord]], dict[str, Any]],
+    force: bool = False,
 ) -> dict[str, Any]:
     """Dispatch recursive code + intent assessment for one or more files/directories (or repo)."""
     if not agent or not convo_id:
@@ -3249,13 +3372,36 @@ def start_assessment(
     clean_targets = [str(t) for t in (targets or []) if str(t).strip()]
     raw_list = clean_targets if clean_targets else [str(target or ".")]
     norm_pairs = _prune_covered_targets([_norm_rel_target(repo_root, raw_t) for raw_t in raw_list])
+
+    stored_entries = read_assessments(repo_root).get("entries", {})
+    cur_intent_hash = _intent_corpus_hash(repo_root)
+    n_intents = len(read_intent_corpus(repo_root)["entries"])
+
+    file_status: dict[str, str] = {}
+    skipped_fresh = 0
     target_infos: list[tuple[str, str, list[str]]] = []
     for rel_t, abs_t in norm_pairs:
         kind_t = "file" if abs_t.is_file() else "dir"
         flist = _list_repo_files(repo_root, rel_t)
         if not flist:
             raise MunchkinError(f"No assessable source files found under '{rel_t}'.")
-        target_infos.append((rel_t, kind_t, flist))
+        stale_or_new: list[str] = []
+        for fp in flist:
+            ev = _eval_file_entry(repo_root, fp, stored_entries, cur_intent_hash, set())
+            if not ev["assessed"]:
+                file_status[fp] = "new"
+                stale_or_new.append(fp)
+            elif ev["stale"]:
+                file_status[fp] = "stale: " + ", ".join(ev["stale_reasons"])
+                stale_or_new.append(fp)
+            else:
+                file_status[fp] = "fresh"
+        if kind_t == "dir" and not force and stale_or_new:
+            skipped_fresh += len(flist) - len(stale_or_new)
+            chosen = stale_or_new
+        else:
+            chosen = flist
+        target_infos.append((rel_t, kind_t, chosen))
 
     target_files = sorted({fp for _, _, flist in target_infos for fp in flist})
     rel_target, kind, _ = target_infos[0]
@@ -3281,37 +3427,56 @@ def start_assessment(
             }
         st.setdefault("stop_retries", {}).pop(session_key(agent, resolved_convo), None)
 
-    listed_preview = "\n".join(f"  - {fp}" for fp in target_files[:40])
-    more_line = f"\n  ... (+{len(target_files) - 40} more files)" if len(target_files) > 40 else ""
+    preview_limit = 30
+    listed_preview = "\n".join(f"  - {fp} [{file_status[fp]}]" for fp in target_files[:preview_limit])
+    more_line = (
+        f"\n  ... (+{len(target_files) - preview_limit} more; returned automatically via remaining_files after each chunk)"
+        if len(target_files) > preview_limit
+        else ""
+    )
     targets_disp = ", ".join(norm_targets)
+    skipped_note = f", {skipped_fresh} fresh skipped" if skipped_fresh else ""
     scope_desc = (
-        f"target '{rel_target}' ({kind}, {len(target_files)} file(s))"
+        f"target '{rel_target}' ({kind}, {len(target_files)} file(s){skipped_note})"
         if len(norm_targets) == 1
-        else f"targets [{targets_disp}] ({len(target_files)} file(s))"
+        else f"targets [{targets_disp}] ({len(target_files)} file(s){skipped_note})"
+    )
+    intent_step = (
+        f"1. Load intent FIRST: call munchkin_get_intent() ({n_intents} active entries in .munchkin/intent.yaml)."
+        if n_intents > 0
+        else "1. Intent corpus: .munchkin/intent.yaml is EMPTY (0 entries; skip munchkin_get_intent())."
+    )
+    chunk_step = (
+        "4. Record in chunks of 10-15 files via munchkin_record_assessment(entries=[...]) "
+        "(OMIT `target` so progress tracks automatically; follow `remaining_files` until `remaining_count == 0`)."
+        if len(target_files) > 15
+        else "4. Record all entries via munchkin_record_assessment(entries=[...]) (OMIT `target`) before ending your turn."
     )
     prompt = (
-        f"Munchkin health assessment requested for {scope_desc}:\n\n"
-        f"Files in scope:\n{listed_preview}{more_line}\n\n"
-        "Instructions (STRICT — do NOT give easy or inflated default scores):\n"
-        "1. Mandatory reads FIRST: call munchkin_get_intent() to load valid repo intent, then read EVERY file in scope "
-        "(never guess from filenames).\n"
-        "2. Calibrate BOTH sub-scores per file against anchored bands — differentiate sharply across files:\n"
-        "   - intent_score (0–100) [intent alignment & why-it-exists clarity]:\n"
-        "       90–100: Purpose AND all non-obvious policies/thresholds/trade-offs match `.munchkin/intent.yaml` or unambiguous specs.\n"
-        "       70–89 : Role is clear, minor defaults/edge-case policies are inferred rather than confirmed.\n"
-        "       45–69 : Contains unexplained magic numbers, non-obvious fallbacks, silent policies, or choices where an engineer asks 'is this intentional?'. "
-        "If `.munchkin/intent.yaml` is empty and a file encodes non-obvious policy decisions, intent_score MUST be <= 70.\n"
-        "       0–44  : Contradicts `.munchkin/intent.yaml`, looks like dead/abandoned logic, or intent cannot be safely inferred.\n"
-        "   - bug_confidence (0–100) [confidence the file is bug-free]:\n"
-        "       90–100: Simple/clear invariants, explicit error handling, and verified test coverage.\n"
-        "       70–89 : Solid overall, minor untested edge cases or subtle assumptions.\n"
-        "       45–69 : Concrete hazards (missing bounds/validation, race/state bugs, silent error swallowing, fragile branches).\n"
-        "       0–44  : Confirmed bug(s) or high-probability failure present in the code right now.\n"
-        "3. Anti-laziness rules:\n"
-        "   - NEVER assign uniform default scores (like 80/85 across every file).\n"
-        "   - If intent_score < 90, `intent_gaps` MUST list concrete symbol/policy questions (no generic filler like 'add docs').\n"
-        "   - If bug_confidence < 90, `bug_risks` MUST cite specific functions, branches, or failure modes (no generic 'add tests').\n"
-        f"4. Record all file entries in batch via munchkin_record_assessment(target='{rel_target}', entries=[...]) before ending your turn."
+        f"Munchkin health assessment for {scope_desc}:\n\n"
+        f"Files to assess:\n{listed_preview}{more_line}\n\n"
+        "Protocol (STRICT — read code, extract evidence BEFORE scoring, differentiate sharply):\n"
+        f"{intent_step}\n"
+        "2. Read EVERY file in scope (never guess from names), then score BOTH axes independently "
+        "(no halo effect — e.g. clean code with unexplained policy = intent 55 / bug 92; clear-intent code with a race = intent 95 / bug 48):\n"
+        "   - intent_score (0-100) [why-it-exists & policy alignment]:\n"
+        "       90-100: Purpose AND non-obvious policies/thresholds/trade-offs match .munchkin/intent.yaml or specs "
+        "(pure boilerplate, thin types/re-exports, standard configs, or accurate docs with no hidden policy may score 85-95 even if intent.yaml is empty).\n"
+        "       70-89 : Clear role; minor defaults inferred rather than confirmed.\n"
+        "       45-69 : Unexplained magic constants, timeouts/retries, fallback order, silent drops/clamps, or product choices where one asks 'intentional?'. "
+        "Policy-bearing files MUST score <= 69 when those policies are undocumented in .munchkin/intent.yaml.\n"
+        "       0-44  : Contradicts .munchkin/intent.yaml, dead logic, or unclear purpose.\n"
+        "   - bug_confidence (0-100) [confidence the file is bug-free]:\n"
+        "       90-100: Clear invariants, explicit error handling, no credible failure modes (tested if non-trivial).\n"
+        "       70-89 : Solid overall; minor edge-case assumptions.\n"
+        "       45-69 : Concrete hazards (bounds, races/state, error swallowing, fragile branches).\n"
+        "       0-44  : Confirmed or high-probability bug present now.\n"
+        "   - File types: tests=contract alignment vs test soundness; configs=setting rationale vs misconfig risk; docs=intent fit vs accuracy.\n"
+        "3. Per-entry output rules (NEVER assign uniform defaults across files):\n"
+        "   - summary: <=140 chars — file role + top finding.\n"
+        "   - intent_gaps: 1-5 symbol/policy questions framed for :MunchkinInterrogate (required if intent_score < 90; [] if >= 90).\n"
+        "   - bug_risks: 1-5 items as 'symbol/line: trigger -> failure mode' (required if bug_confidence < 90; [] if >= 90).\n"
+        f"{chunk_step}"
     )
     try:
         res = dispatch_fn(repo_root, agent, resolved_convo, prompt, pf, [])
@@ -3329,6 +3494,7 @@ def start_assessment(
         "targets": norm_targets,
         "kind": kind,
         "file_count": len(target_files),
+        "skipped_fresh": skipped_fresh,
         "agent": agent,
         "convo_id": resolved_convo,
         **res,
@@ -3358,6 +3524,7 @@ def record_assessment(
     cur_intent_hash = _intent_corpus_hash(repo_root)
     now_str = time.strftime("%Y-%m-%d %H:%M")
     recorded_paths: list[str] = []
+    batch_scores: list[tuple[int, int, list[str], list[str], str]] = []
 
     with _locked_state(repo_root) as st:
         doc = read_assessments(repo_root)
@@ -3371,8 +3538,10 @@ def record_assessment(
                 raise MunchkinError(f"Excluded internal path cannot be recorded: '{rel_p}'.")
             isc = max(0, min(100, _parse_int_id(raw.get("intent_score"), "intent_score")))
             bsc = max(0, min(100, _parse_int_id(raw.get("bug_confidence"), "bug_confidence")))
-            hsc = round((isc + bsc) / 2)
+            hsc = round(_harmonic_mean([float(isc), float(bsc)]))
             fhash = _sha256_file(abs_p) if abs_p.is_file() else ""
+            gaps = _norm_str_list(raw.get("intent_gaps"), "intent_gaps")
+            risks = _norm_str_list(raw.get("bug_risks"), "bug_risks")
             stored_entries[rel_p] = {
                 "path": rel_p,
                 "kind": "file" if abs_p.is_file() else "dir",
@@ -3380,8 +3549,8 @@ def record_assessment(
                 "bug_confidence": bsc,
                 "health_score": hsc,
                 "summary": str(raw.get("summary") or "").strip(),
-                "intent_gaps": _norm_str_list(raw.get("intent_gaps"), "intent_gaps"),
-                "bug_risks": _norm_str_list(raw.get("bug_risks"), "bug_risks"),
+                "intent_gaps": gaps,
+                "bug_risks": risks,
                 "file_hash": fhash,
                 "intent_hash": cur_intent_hash,
                 "agent": str(agent),
@@ -3389,6 +3558,7 @@ def record_assessment(
                 "updated_at": now_str,
             }
             recorded_paths.append(rel_p)
+            batch_scores.append((isc, bsc, gaps, risks, rel_p))
 
         atomic_write_text(assess_path(repo_root), json.dumps(doc, indent=2, sort_keys=True) + "\n")
 
@@ -3415,9 +3585,41 @@ def record_assessment(
         if convo_id:
             st.setdefault("stop_retries", {}).pop(session_key(agent, convo_id), None)
 
-    return {
+        rem_files_set: set[str] = set()
+        rem_targets: list[str] = []
+        for pkey, pinfo in sorted(pending.items()):
+            if isinstance(pinfo, dict) and (
+                not convo_id or (pinfo.get("agent") == agent and pinfo.get("convo_id") == convo_id)
+            ):
+                rem_targets.append(pkey)
+                for fp in pinfo.get("files") or []:
+                    rem_files_set.add(str(fp))
+        rem_sorted = sorted(rem_files_set)
+
+    warnings: list[str] = []
+    missing_gaps = [p for isc, _, gaps, _, p in batch_scores if isc < 90 and not gaps]
+    missing_risks = [p for _, bsc, _, risks, p in batch_scores if bsc < 90 and not risks]
+    if missing_gaps:
+        gap_sample = ", ".join(missing_gaps[:5])
+        warnings.append(f"intent_score < 90 without intent_gaps on {len(missing_gaps)} file(s): {gap_sample}")
+    if missing_risks:
+        risk_sample = ", ".join(missing_risks[:5])
+        warnings.append(f"bug_confidence < 90 without bug_risks on {len(missing_risks)} file(s): {risk_sample}")
+    if len(batch_scores) >= 5:
+        if len({x[0] for x in batch_scores}) == 1:
+            warnings.append("All files in this batch share an identical intent_score; differentiate scores per file.")
+        if len({x[1] for x in batch_scores}) == 1:
+            warnings.append("All files in this batch share an identical bug_confidence; differentiate scores per file.")
+
+    out: dict[str, Any] = {
         "ok": True,
         "recorded": recorded_paths,
         "count": len(recorded_paths),
+        "remaining_count": len(rem_sorted),
+        "remaining_files": rem_sorted[:30],
+        "remaining_targets": rem_targets,
         "assess_file": str(assess_path(repo_root)),
     }
+    if warnings:
+        out["warnings"] = warnings
+    return out

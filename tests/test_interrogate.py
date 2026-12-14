@@ -17,7 +17,7 @@ if PYTHON_DIR not in sys.path:
     sys.path.insert(0, PYTHON_DIR)
 
 from munchkin import hooks, mcp_server, store  # noqa: E402
-from munchkin.yaml_io import dumps_intent_yaml, loads_intent_yaml  # noqa: E402
+from munchkin.yaml_io import atomic_write_text, dumps_intent_yaml, loads_intent_yaml  # noqa: E402
 
 
 class TestInterrogateAndIntent(unittest.TestCase):
@@ -254,6 +254,54 @@ class TestInterrogateAndIntent(unittest.TestCase):
             forced = store.stop_interrogation(repo, session_id=sid, preflight_fn=ok_pf, dispatch_fn=ok_dp, force=True)
             self.assertEqual(forced["session"]["status"], "aborted")
             self.assertEqual(hooks.handle_hook("Stop", {"workspacePaths": [str(repo)], "conversationId": "c-force"})["decision"], "allow")
+
+    def test_interrogate_prompt_polarity_note_feedback_and_bucket_guards(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._init_repo(td)
+            store.register_session(repo, "agy", "c-pr", terminal="tmux", window_id="%5", run_state="idle")
+            ok_pf = lambda *a: {"ok": True, "mode": "tmux"}
+            prompts: list[str] = []
+            ok_dp = lambda r, ag, cv, prompt, pf, recs: (prompts.append(prompt) or {"ok": True, "mode": "tmux"})
+
+            # Empty intent corpus skips munchkin_get_intent() in initial prompt and omits obsolete audit
+            s0 = store.start_interrogation(repo, agent="agy", convo_id="c-pr", preflight_fn=ok_pf, dispatch_fn=ok_dp)
+            sid0 = s0["session"]["session_id"]
+            self.assertIn("skip munchkin_get_intent()", prompts[-1])
+            self.assertNotIn("Obsolete-intent audit", prompts[-1])
+            store.interrogate_ask(repo, session_id=sid0, question="Confirm default?")
+            store.stop_interrogation(repo, session_id=sid0, preflight_fn=ok_pf, dispatch_fn=ok_dp, force=True)
+
+            # Non-empty intent corpus includes obsolete YES=discard polarity and NOTE feedback warning
+            atomic_write_text(
+                store.intent_path(repo),
+                dumps_intent_yaml({
+                    "next_intent_id": 2,
+                    "entries": [{"id": 1, "topic": "cli", "statement": "Legacy rule.", "source_convo": "agy:c", "updated_at": "2026-12-13"}],
+                }),
+            )
+            s1 = store.start_interrogation(repo, agent="agy", convo_id="c-pr", preflight_fn=ok_pf, dispatch_fn=ok_dp)
+            sid1 = s1["session"]["session_id"]
+            self.assertIn("YES = discard #k", prompts[-1])
+            store.interrogate_ask(repo, session_id=sid1, question="Discard legacy rule?", obsolete_intent_id=1)
+            store.answer_interrogation(repo, session_id=sid1, answer="note", note="drop #1 and rename", preflight_fn=ok_pf, dispatch_fn=ok_dp)
+            self.assertIn("NOT confirmed for discard", prompts[-1])
+            self.assertIn("Incorporate this NOTE", prompts[-1])
+            # Dedicated YES unlocks #1 and lists it in _wrapup_prompt
+            store.interrogate_ask(repo, session_id=sid1, question="Discard #1?", obsolete_intent_id=1)
+            store.answer_interrogation(repo, session_id=sid1, answer="yes", preflight_fn=ok_pf, dispatch_fn=ok_dp)
+            store.stop_interrogation(repo, session_id=sid1, preflight_fn=ok_pf, dispatch_fn=ok_dp)
+            self.assertIn("Confirmed discards for discard_intents: #1", prompts[-1])
+            store.stop_interrogation(repo, session_id=sid1, preflight_fn=ok_pf, dispatch_fn=ok_dp, force=True)
+
+            # Issue-scoped wrapup on unstaged issues/ forbids passing staging
+            rec = store.create_issue(repo, "agy", "c-pr", "Spec check", "S", "F")
+            si = store.start_interrogation(repo, issue_id=rec.id, preflight_fn=ok_pf, dispatch_fn=ok_dp)
+            self.assertIn("do NOT pass staging", prompts[-1])
+            sid_i = si["session"]["session_id"]
+            store.interrogate_ask(repo, session_id=sid_i, question="Keep S?")
+            store.answer_interrogation(repo, session_id=sid_i, answer="yes", preflight_fn=ok_pf, dispatch_fn=ok_dp)
+            store.stop_interrogation(repo, session_id=sid_i, preflight_fn=ok_pf, dispatch_fn=ok_dp)
+            self.assertIn("do NOT pass staging", prompts[-1])
 
 
 if __name__ == "__main__":

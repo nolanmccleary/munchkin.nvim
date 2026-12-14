@@ -37,56 +37,63 @@ def _tool(
         "type": "object",
         "properties": {k: _prop(v) for k, v in props.items()},
     }
-    if required is not None:
+    if required:
         schema["required"] = required
     return {"name": name, "description": description, "inputSchema": schema}
 
 
 _STR_ARR = {"type": "array", "items": {"type": "string"}}
+_ASSESS_ENTRY_PROPS = {
+    "path": {"type": "string"},
+    "intent_score": {"type": "integer"},
+    "bug_confidence": {"type": "integer"},
+    "summary": {"type": "string"},
+    "intent_gaps": _STR_ARR,
+    "bug_risks": _STR_ARR,
+}
 
 TOOLS: list[dict[str, Any]] = [
     _tool(
         "munchkin_create_issue",
-        "Create a new issue YAML in .munchkin/<agent>/<convo_id>/issues/.",
+        "Propose a new issue YAML in issues/.",
         {
-            "title": ("string", "Short issue title (e.g. 'Fix data leaks')."),
-            "issue_summary": ("string", "Concise summary of the issue."),
-            "proposed_fix": ("string", "Concise summary of the proposed fix."),
-            "user_message": ("string", "The user's message or request that prompted creating this issue (recorded as the first convo history entry)."),
-            "agent": ("string", "Origin agent name (defaults to 'agy')."),
-            "convo_id": ("string", "Origin conversation ID (defaults to active session)."),
-            "assignee_agent": ("string", "Optional target agent to assign to."),
-            "assignee_convo_id": ("string", "Optional target conversation ID to assign to."),
+            "title": "string",
+            "issue_summary": "string",
+            "proposed_fix": "string",
+            "user_message": ("string", "User prompt that raised this issue (logged as first convo entry)."),
+            "agent": "string",
+            "convo_id": "string",
+            "assignee_agent": "string",
+            "assignee_convo_id": "string",
         },
         ["title", "issue_summary", "proposed_fix"],
     ),
     _tool(
         "munchkin_list_issues",
-        "List all Munchkin issues across .munchkin/ with compact metadata.",
+        "List issues across buckets with compact metadata.",
         {"agent": "string", "convo_id": "string", "bucket": "bucket"},
     ),
     _tool(
         "munchkin_search_issues",
-        "Search Munchkin issues by text query across titles, summaries, fixes, and comments.",
+        "Search issues by text across titles, summaries, fixes, and comments.",
         {"query": "string", "agent": "string", "convo_id": "string", "bucket": "bucket"},
         ["query"],
     ),
     _tool(
         "munchkin_get_issue",
-        "Read the full YAML fields and optional consult transcript for an issue ID.",
+        "Read full issue YAML fields and convo/consult transcript.",
         {"issue_id": "integer"},
         ["issue_id"],
     ),
     _tool(
         "munchkin_update_staging",
-        "Update staging summary and files_touched on one staged issue or a batch via updates=[...].",
+        "Update staging summary and exact repo-relative files_touched (single issue or batch updates=[...]).",
         {
             "issue_id": "integer",
-            "staging": ("string", "Concise summary of changes made."),
-            "files_touched": {**_STR_ARR, "description": "Repo-relative paths modified for this issue."},
+            "staging": "string",
+            "files_touched": _STR_ARR,
             "updates": {
                 "type": "array",
-                "description": "Optional batch list of {issue_id, staging, files_touched?} updates.",
                 "items": {
                     "type": "object",
                     "properties": {"issue_id": {"type": "integer"}, "staging": {"type": "string"}, "files_touched": _STR_ARR},
@@ -94,29 +101,28 @@ TOOLS: list[dict[str, Any]] = [
                 },
             },
         },
-        [],
     ),
     _tool(
         "munchkin_sync_comments",
-        "Sync terminal-side user feedback into staging_comments and record its hash.",
+        "Sync terminal review feedback into staging_comments.",
         {"issue_id": "integer", "staging_comments": "string"},
         ["issue_id", "staging_comments"],
     ),
     _tool(
         "munchkin_mark_fixed",
-        "Move a staged issue to fixed/ (gated by user approval hook).",
+        "Move a staged issue to fixed/ (requires interactive user approval).",
         {"issue_id": "integer"},
         ["issue_id"],
     ),
     _tool(
         "munchkin_drop_issue",
-        "Request dropping/deleting an obsolete or superseded issue YAML (gated by user approval hook).",
-        {"issue_id": "integer", "reason": ("string", "Why the issue is being dropped or superseded.")},
+        "Delete an obsolete or superseded issue YAML (requires interactive user approval).",
+        {"issue_id": "integer", "reason": "string"},
         ["issue_id"],
     ),
     _tool(
         "munchkin_ask_agent",
-        "Asynchronously ask another agent conversation a question about an issue via consults/<id>.convo.txt.",
+        "Asynchronously consult another agent conversation on an issue (requires interactive user approval).",
         {
             "issue_id": "integer",
             "target_agent": "string",
@@ -129,7 +135,7 @@ TOOLS: list[dict[str, Any]] = [
     ),
     _tool(
         "munchkin_reply_consult",
-        "Reply to an async consultation in consults/<id>.convo.txt and notify/queue the caller.",
+        "Reply to an async consultation and queue/deliver it to the caller.",
         {
             "issue_id": "integer",
             "reply_to_agent": "string",
@@ -142,11 +148,11 @@ TOOLS: list[dict[str, Any]] = [
     ),
     _tool(
         "munchkin_log_reply",
-        "Log a concise agent reply (and optional terminal-side user message) into consults/<id>.convo.txt and clear pending reply status.",
+        "Log an agent reply (and optional terminal user_message) to issue convo history.",
         {
             "issue_id": "integer",
-            "message": ("string", "Concise summary of the agent's reply regarding this issue."),
-            "user_message": ("string", "Optional terminal-side user prompt/feedback about this issue."),
+            "message": "string",
+            "user_message": "string",
             "agent": "string",
             "convo_id": "string",
         },
@@ -154,30 +160,27 @@ TOOLS: list[dict[str, Any]] = [
     ),
     _tool(
         "munchkin_get_intent",
-        "Read the formalized active repo intent corpus (.munchkin/intent.yaml).",
+        "Read active repo-wide intent corpus from .munchkin/intent.yaml.",
         {},
     ),
     _tool(
         "munchkin_interrogate_ask",
-        "Pose one adaptive yes/no question in an active :MunchkinInterrogate session (hard cap 20).",
+        "Pose ONE atomic yes/no question in an active interrogation session (max 20).",
         {
-            "session_id": ("string", "Active interrogation session ID (e.g. 'int-1')."),
-            "question": ("string", "Concise yes/no question for the user."),
-            "obsolete_intent_id": ("integer", "Optional existing intent ID in .munchkin/intent.yaml to confirm discarding if obsolete."),
-            "agent": "string",
-            "convo_id": "string",
+            "session_id": "string",
+            "question": ("string", "Atomic yes/no proposition (no 'A or B?' / 'A and B?'; YES confirms)."),
+            "obsolete_intent_id": ("integer", "Intent ID #k to confirm discarding (YES=discard, NO=keep)."),
         },
         ["session_id", "question"],
     ),
     _tool(
         "munchkin_interrogate_finish",
-        "Finalize an active interrogation session, saving Q&A + updates to .munchkin/intent.yaml or issue convo+YAML.",
+        "Finalize interrogation, persisting intent rules (timeless atomic statements, topic slugs) or changed issue fields.",
         {
-            "session_id": ("string", "Active interrogation session ID (e.g. 'int-1')."),
-            "summary": ("string", "Concise summary of clarified intent or decisions."),
+            "session_id": "string",
+            "summary": "string",
             "add_intents": {
                 "type": "array",
-                "description": "New settled repo intent entries [{topic, statement}] to add to .munchkin/intent.yaml.",
                 "items": {
                     "type": "object",
                     "properties": {"topic": {"type": "string"}, "statement": {"type": "string"}},
@@ -186,7 +189,6 @@ TOOLS: list[dict[str, Any]] = [
             },
             "update_intents": {
                 "type": "array",
-                "description": "Existing repo intent entries [{id, topic?, statement}] to refine in .munchkin/intent.yaml.",
                 "items": {
                     "type": "object",
                     "properties": {"id": {"type": "integer"}, "topic": {"type": "string"}, "statement": {"type": "string"}},
@@ -195,52 +197,41 @@ TOOLS: list[dict[str, Any]] = [
             },
             "discard_intents": {
                 "type": "array",
-                "description": "Obsolete repo intent IDs [{id, reason?}] explicitly confirmed 'yes' by user.",
+                "description": "IDs confirmed YES via obsolete_intent_id.",
                 "items": {
                     "type": "object",
                     "properties": {"id": {"type": "integer"}, "reason": {"type": "string"}},
                     "required": ["id"],
                 },
             },
-            "issue_summary": ("string", "Optional updated issue_summary for issue-scoped interrogations."),
-            "proposed_fix": ("string", "Optional updated proposed_fix for issue-scoped interrogations."),
-            "staging": ("string", "Optional updated staging notes for staged issue interrogations."),
-            "agent": "string",
-            "convo_id": "string",
+            "issue_summary": "string",
+            "proposed_fix": "string",
+            "staging": ("string", "Replacement staging notes (staged issues only; omit if unchanged)."),
         },
         ["session_id", "summary"],
     ),
     _tool(
         "munchkin_record_assessment",
-        "Record calibrated intent_score (0-100) and bug_confidence (0-100) assessment entries into .munchkin/assess.json.",
+        "Record calibrated scores (summary <=140c; intent_gaps/bug_risks required <90); returns remaining_count/remaining_files.",
         {
-            "target": ("string", "Optional assessed target root (file or dir) to clear pending_assessments."),
-            "path": ("string", "Single-entry repo-relative path (alternative to entries=[...])."),
-            "intent_score": ("integer", "0-100 confidence that code matches/justifies repo intent."),
-            "bug_confidence": ("integer", "0-100 confidence that target is free of bugs."),
-            "summary": ("string", "Concise assessment summary."),
-            "intent_gaps": {**_STR_ARR, "description": "Ambiguities or code not clearly justified by intent."},
-            "bug_risks": {**_STR_ARR, "description": "Concrete bug risks, edge cases, or fragile invariants."},
+            "target": ("string", "Force-clear override; OMIT for incremental/chunked tracking."),
+            "path": "string",
+            "intent_score": "integer",
+            "bug_confidence": "integer",
+            "summary": "string",
+            "intent_gaps": _STR_ARR,
+            "bug_risks": _STR_ARR,
             "entries": {
                 "type": "array",
-                "description": "Batch list of {path, intent_score, bug_confidence, summary?, intent_gaps?, bug_risks?} items.",
                 "items": {
                     "type": "object",
-                    "properties": {
-                        "path": {"type": "string"},
-                        "intent_score": {"type": "integer"},
-                        "bug_confidence": {"type": "integer"},
-                        "summary": {"type": "string"},
-                        "intent_gaps": _STR_ARR,
-                        "bug_risks": _STR_ARR,
-                    },
+                    "properties": _ASSESS_ENTRY_PROPS,
                     "required": ["path", "intent_score", "bug_confidence"],
                 },
             },
             "agent": "string",
             "convo_id": "string",
         },
-        [],
     ),
 ]
 
@@ -316,8 +307,31 @@ def _resolve_caller(
     raise store.MunchkinError("Could not determine conversation ID; pass convo_id explicitly.")
 
 
+def _min_issue(rec: store.IssueRecord) -> dict[str, Any]:
+    return {"id": rec.id, "bucket": rec.bucket, "title": str(rec.data.get("title") or "")}
+
+
+def _compact_issue(rec: store.IssueRecord) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "id": rec.id,
+        "bucket": rec.bucket,
+        "agent": rec.agent,
+        "convo_id": rec.convo_id,
+        "title": str(rec.data.get("title") or ""),
+    }
+    if rec.data.get("fixed"):
+        out["fixed"] = True
+    if rec.data.get("assignee"):
+        out["assignee"] = rec.data["assignee"]
+    if rec.data.get("ownership_history"):
+        out["ownership_history"] = rec.data["ownership_history"]
+    if rec.data.get("files_touched"):
+        out["files_touched"] = rec.data["files_touched"]
+    return out
+
+
 def _ok_issue(rec: store.IssueRecord) -> dict[str, Any]:
-    return {"ok": True, "issue": rec.summary_dict()}
+    return {"ok": True, "issue": _min_issue(rec)}
 
 
 def _handle_create(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
@@ -347,9 +361,16 @@ def _handle_create(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
 def _handle_get(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
     iid = store._parse_int_id(args.get("issue_id"), "issue_id")
     rec = store.get_issue(repo_root, iid)
+    out = _compact_issue(rec)
+    for key in ("issue_summary", "proposed_fix", "staging", "staging_comments"):
+        val = str(rec.data.get(key) or "").strip()
+        if val:
+            out[key] = val
     cpath = store.consult_path(repo_root, iid)
-    consult_text = cpath.read_text(encoding="utf-8") if cpath.is_file() else ""
-    return {"ok": True, "issue": {**rec.summary_dict(), "data": rec.data, "consult_transcript": consult_text}}
+    consult_text = cpath.read_text(encoding="utf-8").strip() if cpath.is_file() else ""
+    if consult_text:
+        out["consult_transcript"] = consult_text
+    return {"ok": True, "issue": out}
 
 
 def _handle_update_staging(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
@@ -357,7 +378,7 @@ def _handle_update_staging(repo_root: Path, args: dict[str, Any]) -> dict[str, A
     if updates is not None and not isinstance(updates, list):
         raise store.MunchkinError("updates must be a list of update objects.")
     if isinstance(updates, list) and updates:
-        return {"ok": True, "issues": [r.summary_dict() for r in store.update_staging_batch(repo_root, updates)]}
+        return {"ok": True, "issues": [_min_issue(r) for r in store.update_staging_batch(repo_root, updates)]}
     if "issue_id" not in args or args.get("staging") is None or isinstance(args.get("staging"), (dict, list, bool)):
         raise store.MunchkinError("Provide issue_id + staging or a non-empty updates list.")
     files_touched = _opt_str_list(args.get("files_touched"), "files_touched")
@@ -377,7 +398,7 @@ def _handle_ask(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
     target_agent = store._validate_id_segment(_req_nonempty_str(args, "target_agent"), "target_agent")
     target_convo = store._validate_id_segment(_req_nonempty_str(args, "target_convo_id"), "target_convo_id")
     question = _req_nonempty_str(args, "question")
-    return store.ask_agent(
+    res = store.ask_agent(
         repo_root,
         issue_id=iid,
         caller_agent=ca,
@@ -388,6 +409,12 @@ def _handle_ask(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
         preflight_fn=transport.preflight_target,
         dispatch_fn=transport.dispatch_target,
     )
+    out: dict[str, Any] = {"ok": bool(res.get("ok")), "issue_id": iid, "round": res["round"]}
+    if not out["ok"]:
+        err = (res.get("dispatch") or {}).get("error")
+        if err:
+            out["error"] = err
+    return out
 
 
 def _handle_reply(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
@@ -403,7 +430,7 @@ def _handle_reply(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
     reply_agent = store._validate_id_segment(_req_nonempty_str(args, "reply_to_agent"), "reply_to_agent")
     reply_convo = store._validate_id_segment(_req_nonempty_str(args, "reply_to_convo_id"), "reply_to_convo_id")
     answer = _req_nonempty_str(args, "answer")
-    return store.reply_consult(
+    res = store.reply_consult(
         repo_root,
         issue_id=iid,
         responder_agent=ra,
@@ -414,6 +441,7 @@ def _handle_reply(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
         preflight_fn=transport.preflight_target,
         dispatch_fn=transport.dispatch_target,
     )
+    return {"ok": True, "queued": bool(res.get("queued")), "issue_id": iid}
 
 
 def _handle_log_reply(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
@@ -423,7 +451,7 @@ def _handle_log_reply(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
     user_msg = args.get("user_message")
     if user_msg is not None and not isinstance(user_msg, str):
         raise store.MunchkinError("user_message must be a string.")
-    return store.log_reply(
+    res = store.log_reply(
         repo_root,
         issue_id=iid,
         agent=agent,
@@ -431,13 +459,14 @@ def _handle_log_reply(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
         message=msg,
         user_message=user_msg,
     )
+    return {"ok": True, "issue_id": iid, "history_len": len(res.get("history") or [])}
 
 
 def _handle_interrogate_ask(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
     agent = _validate_opt_seg(args.get("agent"), "agent") or "agy"
     convo_id = _validate_opt_seg(args.get("convo_id"), "convo_id") or ""
     obs = args.get("obsolete_intent_id")
-    return store.interrogate_ask(
+    res = store.interrogate_ask(
         repo_root,
         session_id=_req_nonempty_str(args, "session_id"),
         question=_req_nonempty_str(args, "question"),
@@ -445,6 +474,15 @@ def _handle_interrogate_ask(repo_root: Path, args: dict[str, Any]) -> dict[str, 
         agent=agent,
         convo_id=convo_id,
     )
+    out: dict[str, Any] = {
+        "ok": True,
+        "q_index": res["q_index"],
+        "remaining": res["remaining"],
+        "next_step": res["next_step"],
+    }
+    if res.get("obsolete_intent_id") is not None:
+        out["obsolete_intent_id"] = res["obsolete_intent_id"]
+    return out
 
 
 def _handle_interrogate_finish(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
@@ -453,7 +491,7 @@ def _handle_interrogate_finish(repo_root: Path, args: dict[str, Any]) -> dict[st
     for field in ("add_intents", "update_intents", "discard_intents"):
         if args.get(field) is not None and not isinstance(args[field], list):
             raise store.MunchkinError(f"{field} must be a list.")
-    return store.interrogate_finish(
+    res = store.interrogate_finish(
         repo_root,
         session_id=_req_nonempty_str(args, "session_id"),
         summary=_req_nonempty_str(args, "summary"),
@@ -466,6 +504,14 @@ def _handle_interrogate_finish(repo_root: Path, args: dict[str, Any]) -> dict[st
         agent=agent,
         convo_id=convo_id,
     )
+    out: dict[str, Any] = {"ok": True, "session_id": res["session_id"], "status": res["status"]}
+    for out_k, src_k in (("added_ids", "added"), ("updated_ids", "updated"), ("discarded_ids", "discarded")):
+        ids = [int(item["id"]) for item in (res.get(src_k) or []) if isinstance(item, dict) and "id" in item]
+        if ids:
+            out[out_k] = ids
+    if isinstance(res.get("issue"), dict):
+        out["issue_id"] = res["issue"]["id"]
+    return out
 
 
 def _handle_record_assessment(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
@@ -474,31 +520,42 @@ def _handle_record_assessment(repo_root: Path, args: dict[str, Any]) -> dict[str
     if entries is not None and not isinstance(entries, list):
         raise store.MunchkinError("entries must be a list of assessment records.")
     if isinstance(entries, list) and entries:
-        return store.record_assessment(
+        res = store.record_assessment(
             repo_root,
             entries=entries,
             target=args.get("target"),
             agent=agent,
             convo_id=convo_id,
         )
-    if "path" not in args or "intent_score" not in args or "bug_confidence" not in args:
-        raise store.MunchkinError("Provide entries=[...] or single-entry path, intent_score, and bug_confidence.")
-    intent_gaps = _opt_str_list(args.get("intent_gaps"), "intent_gaps") or []
-    bug_risks = _opt_str_list(args.get("bug_risks"), "bug_risks") or []
-    return store.record_assessment(
-        repo_root,
-        entries=[{
-            "path": _req_nonempty_str(args, "path"),
-            "intent_score": args["intent_score"],
-            "bug_confidence": args["bug_confidence"],
-            "summary": str(args.get("summary") or ""),
-            "intent_gaps": intent_gaps,
-            "bug_risks": bug_risks,
-        }],
-        target=args.get("target") or str(args["path"]),
-        agent=agent,
-        convo_id=convo_id,
-    )
+    else:
+        if "path" not in args or "intent_score" not in args or "bug_confidence" not in args:
+            raise store.MunchkinError("Provide entries=[...] or single-entry path, intent_score, and bug_confidence.")
+        intent_gaps = _opt_str_list(args.get("intent_gaps"), "intent_gaps") or []
+        bug_risks = _opt_str_list(args.get("bug_risks"), "bug_risks") or []
+        res = store.record_assessment(
+            repo_root,
+            entries=[{
+                "path": _req_nonempty_str(args, "path"),
+                "intent_score": args["intent_score"],
+                "bug_confidence": args["bug_confidence"],
+                "summary": str(args.get("summary") or ""),
+                "intent_gaps": intent_gaps,
+                "bug_risks": bug_risks,
+            }],
+            target=args.get("target") or str(args["path"]),
+            agent=agent,
+            convo_id=convo_id,
+        )
+    out: dict[str, Any] = {
+        "ok": True,
+        "count": res["count"],
+        "remaining_count": res.get("remaining_count", 0),
+        "remaining_files": res.get("remaining_files", []),
+        "remaining_targets": res.get("remaining_targets", []),
+    }
+    if res.get("warnings"):
+        out["warnings"] = res["warnings"]
+    return out
 
 
 def _handle_list_issues(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
@@ -507,7 +564,7 @@ def _handle_list_issues(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]
     bucket = _validate_opt_seg(args.get("bucket"), "bucket")
     return {
         "ok": True,
-        "issues": [rec.summary_dict() for rec in store.scan_issues(repo_root, agent=agent, convo_id=convo, bucket=bucket)],
+        "issues": [_compact_issue(rec) for rec in store.scan_issues(repo_root, agent=agent, convo_id=convo, bucket=bucket)],
     }
 
 
@@ -518,7 +575,7 @@ def _handle_search_issues(repo_root: Path, args: dict[str, Any]) -> dict[str, An
     return {
         "ok": True,
         "issues": [
-            rec.summary_dict()
+            _compact_issue(rec)
             for rec in store.search_issues(repo_root, query=str(args.get("query") or ""), agent=agent, convo_id=convo, bucket=bucket)
         ],
     }
@@ -546,13 +603,12 @@ _TOOL_HANDLERS: dict[str, Callable[[Path, dict[str, Any]], dict[str, Any]]] = {
     "munchkin_mark_fixed": lambda r, a: _ok_issue(store.mark_fixed(r, issue_id=store._parse_int_id(a.get("issue_id"), "issue_id"))),
     "munchkin_drop_issue": lambda r, a: {
         "ok": True,
-        "dropped": store.drop_issues(r, [store._parse_int_id(a.get("issue_id"), "issue_id")])["dropped"],
-        "reason": str(a.get("reason") or ""),
+        "dropped": [{"id": d["id"], "bucket": d["bucket"]} for d in store.drop_issues(r, [store._parse_int_id(a.get("issue_id"), "issue_id")])["dropped"]],
     },
     "munchkin_ask_agent": _handle_ask,
     "munchkin_reply_consult": _handle_reply,
     "munchkin_log_reply": _handle_log_reply,
-    "munchkin_get_intent": lambda r, _a: store.get_intent_corpus(r),
+    "munchkin_get_intent": lambda r, _a: {"ok": True, "entries": store.get_intent_corpus(r)["entries"]},
     "munchkin_interrogate_ask": _handle_interrogate_ask,
     "munchkin_interrogate_finish": _handle_interrogate_finish,
     "munchkin_record_assessment": _handle_record_assessment,
@@ -620,10 +676,10 @@ def handle_rpc_message(repo_root: Path, msg: Any) -> dict[str, Any] | None:
             res = _call_tool(repo_root, str(params.get("name", "")), args)
             return _rpc_ok(
                 msg_id,
-                {"content": [{"type": "text", "text": json.dumps(res, indent=2)}], "isError": not bool(res.get("ok", True))},
+                {"content": [{"type": "text", "text": json.dumps(res, separators=(",", ":"))}], "isError": not bool(res.get("ok", True))},
             )
         except Exception as exc:
-            return _rpc_ok(msg_id, {"content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(exc)})}], "isError": True})
+            return _rpc_ok(msg_id, {"content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(exc)}, separators=(",", ":"))}], "isError": True})
     return _rpc_err(msg_id, -32601, f"Method not found: {method}")
 
 

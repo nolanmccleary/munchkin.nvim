@@ -23,47 +23,11 @@ PLUGIN_REL_DIR = Path(".agents") / "plugins" / "munchkin"
 
 AGENTS_RULES_CONTENT = """# Munchkin Contract
 
-This repository uses **Munchkin** to coordinate issue tracking, staged fixes, and multi-agent handoffs.
-
-## Mandatory Rules
-
-1. **Never edit `.munchkin/` or `.agents/plugins/munchkin/` directly.**
-   - All reads/writes to issues, staging summaries, comments, and cross-agent consults **must** go through `munchkin_*` MCP tools.
-   - In Antigravity (`agy`), invoke these immediately via `call_mcp_tool` with `ServerName: "munchkin_munchkin"`, `ToolName: "<tool>"`, and `Arguments: {...}` (do **not** spend steps reading `~/.gemini` docs or plugin files):
-     - `munchkin_create_issue`: `{"title", "issue_summary", "proposed_fix", optional "user_message", optional "assignee_agent", optional "assignee_convo_id"}`
-     - `munchkin_list_issues`: `{optional "agent", optional "convo_id", optional "bucket"}`
-     - `munchkin_search_issues`: `{"query", optional "agent", optional "convo_id", optional "bucket"}`
-     - `munchkin_get_issue`: `{"issue_id"}`
-     - `munchkin_update_staging`: `{"issue_id", "staging", optional "files_touched": [...]}` (or batch `{"updates": [{"issue_id", "staging", optional "files_touched"}, ...]}`)
-     - `munchkin_sync_comments`: `{"issue_id", "staging_comments"}`
-     - `munchkin_mark_fixed`: `{"issue_id"}` (requires user confirmation)
-     - `munchkin_drop_issue`: `{"issue_id", optional "reason"}` (requires user confirmation to delete obsolete/superseded issues)
-     - `munchkin_ask_agent`: `{"issue_id", "target_agent", "target_convo_id", "question"}` (requires user confirmation)
-     - `munchkin_reply_consult`: `{"issue_id", "reply_to_agent", "reply_to_convo_id", "answer"}`
-     - `munchkin_log_reply`: `{"issue_id", "message", optional "user_message"}` (log a concise response or terminal discussion into the issue's convo history)
-     - `munchkin_get_intent`: `{}` (read the active repo-wide intent corpus in `.munchkin/intent.yaml`)
-     - `munchkin_interrogate_ask`: `{"session_id", "question", optional "obsolete_intent_id"}` (pose one adaptive yes/no question during `:MunchkinInterrogate`, hard cap 20)
-     - `munchkin_interrogate_finish`: `{"session_id", "summary", optional "add_intents", optional "update_intents", optional "discard_intents", optional "issue_summary", optional "proposed_fix", optional "staging"}`
-     - `munchkin_record_assessment`: `{"entries": [{"path", "intent_score", "bug_confidence", optional "summary", optional "intent_gaps", optional "bug_risks"}], optional "target"}` (also accepts single-entry fields)
-2. **Propose before editing project code:**
-   - During normal conversation, project file edits are blocked while your `<agent>/<convo_id>/staged/` bucket is empty.
-   - After diagnosing an issue with the user, create an issue YAML with `munchkin_create_issue` (`title`, `issue_summary`, `proposed_fix`, `user_message` = the user's message that raised/motivated the issue, and optional `assignee_agent`/`assignee_convo_id`). Keep summaries concise so they double as your chat summary without wasting tokens.
-3. **Working staged issues (`:MunchkinStage` / `:MunchkinProcess`):**
-   - When kicked with issue IDs, implement the fix in project files and update each issue's `staging` summary and `files_touched` via `munchkin_update_staging` before ending your turn.
-   - If the user provides review feedback directly in the terminal instead of editing `staging_comments`, sync it via `munchkin_sync_comments`.
-   - Never move an issue to `fixed/` without explicit user approval (`munchkin_mark_fixed` requires user confirmation, or the user runs `:MunchkinApprove`).
-4. **Per-issue conversation history & cross-agent lookup:**
-   - When kicked with a user message from an issue's Convo History pane, log your concise reply via `munchkin_log_reply`. When discussing an issue directly in the terminal, always pass BOTH `user_message` (what the user asked/said) and `message` (your reply) to `munchkin_log_reply` so the thread captures both sides.
-   - Use `munchkin_search_issues` and `munchkin_get_issue` to inspect issues owned by other agents/conversations.
-   - If you need clarification from another agent's conversation, call `munchkin_ask_agent` (asynchronous via `.munchkin/consults/<id>.convo.txt`). When asked a consult question, answer via `munchkin_reply_consult`.
-5. **Repo Intent Corpus & Interrogation (`:MunchkinInterrogate`):**
-   - Check `munchkin_get_intent` before proposing architectural changes so settled repo decisions stay consistent.
-   - During `:MunchkinInterrogate`, inspect the codebase (and issue/intent corpus), ask ONE crisp yes/no question at a time via `munchkin_interrogate_ask`, and end your turn to wait for the user's answer (max 20 questions).
-   - If newer code/features made an existing `.munchkin/intent.yaml` entry `#k` obsolete or redundant, confirm its removal first with `obsolete_intent_id=k`; `munchkin_interrogate_finish` rejects unconfirmed discards.
-6. **Codebase & Target Health Assessment (`:MunchkinAssess`):**
-   - Always call `munchkin_get_intent()` first and actually read every file in scope (never score uniformly or inflate defaults).
-   - Anchor `intent_score` cleanly (`90–100` justified by `.munchkin/intent.yaml`/specs, `45–69` for unexplained magic thresholds/policies — and `<=70` if `.munchkin/intent.yaml` is empty while encoding non-obvious policies — `0–44` for dead/contradictory logic) and `bug_confidence` (`90–100` verified/safe, `45–69` concrete hazards, `0–44` active bug).
-   - Cite symbol/policy-specific `intent_gaps` whenever `intent_score < 90` and concrete function/branch `bug_risks` whenever `bug_confidence < 90`, then record via `munchkin_record_assessment`.
+1. **MCP-only `.munchkin/`:** Never read/edit `.munchkin/` or `.agents/plugins/munchkin/` directly (or via shell). Call `munchkin_*` via `call_mcp_tool(ServerName="munchkin_munchkin", ToolName="<tool>", Arguments={...})` immediately without reading `~/.gemini` or plugin files.
+2. **Intent & edit lock:** Check `munchkin_get_intent` before architectural/policy changes. While `staged/` is empty, project edits are blocked: read relevant code first, then propose via `munchkin_create_issue` (root cause, files/symbols, proposed fix, `user_message`).
+3. **Staged work (`:MunchkinStage`/`:MunchkinProcess`):** Call `munchkin_get_issue` if latest spec/history isn't in context; implement + verify; then call `munchkin_update_staging` with concise summary + exact per-issue `files_touched` (batch `updates=[...]` for >=2 issues since `PostToolUse` tags all staged issues). Sync terminal feedback via `munchkin_sync_comments`. `munchkin_mark_fixed`/`munchkin_drop_issue` require approval (denied headlessly).
+4. **Chat & consults:** On `issues/`/`fixed/`, do not edit code—reply via `munchkin_log_reply`. On `staged/`, use `munchkin_log_reply` for Q&A or `munchkin_update_staging` after code edits. For terminal issue talks, pass `user_message` + `message` to `munchkin_log_reply`. Use `munchkin_search_issues`/`munchkin_get_issue` across convos; consult via `munchkin_ask_agent` and reply concisely via `munchkin_reply_consult` without editing code.
+5. **Interrogate & Assess:** On `:MunchkinInterrogate` or `:MunchkinAssess` kicks, follow the dispatched protocol (`munchkin_interrogate_ask`/`munchkin_interrogate_finish` or `munchkin_record_assessment`).
 """
 
 

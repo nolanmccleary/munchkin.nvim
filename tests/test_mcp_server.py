@@ -340,8 +340,9 @@ class TestMCPServerSubprocess(unittest.TestCase):
 
                 r_reply = json.loads(read_line_timeout())
                 self.assertFalse(r_reply["result"]["isError"])
-                hist = json.loads(r_reply["result"]["content"][0]["text"])["history"]
-                self.assertEqual(len(hist), 3)
+                reply_body = json.loads(r_reply["result"]["content"][0]["text"])
+                self.assertEqual(reply_body["history_len"], 3)
+                self.assertEqual(len(store.read_history(raw_repo, 0)), 3)
 
                 r_err = json.loads(read_line_timeout())
                 self.assertTrue(r_err["result"]["isError"])

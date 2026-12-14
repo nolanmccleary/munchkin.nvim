@@ -40,21 +40,19 @@ _MCP_CONVO_FIELDS = {
     "munchkin_ask_agent": ("caller_agent", "caller_convo_id"),
     "munchkin_reply_consult": ("responder_agent", "responder_convo_id"),
     "munchkin_log_reply": ("agent", "convo_id"),
-    "munchkin_interrogate_ask": ("agent", "convo_id"),
-    "munchkin_interrogate_finish": ("agent", "convo_id"),
     "munchkin_record_assessment": ("agent", "convo_id"),
 }
 _GATED_MCP_TOOLS = {
     "munchkin_mark_fixed": (
-        "Munchkin: headless runs cannot interactively approve moving issues to fixed/.",
+        "Munchkin: headless runs cannot approve moving issues to fixed/; leave in staged/, call munchkin_update_staging, and let the user run :MunchkinApprove.",
         "Munchkin: explicit user approval required to move an issue to fixed/.",
     ),
     "munchkin_drop_issue": (
-        "Munchkin: headless runs cannot interactively approve dropping issues.",
+        "Munchkin: headless runs cannot approve dropping issues; leave intact and note your drop recommendation in staging or munchkin_log_reply.",
         "Munchkin: explicit user approval required to drop/delete an issue.",
     ),
     "munchkin_ask_agent": (
-        "Munchkin: headless runs cannot interactively approve agent consultations.",
+        "Munchkin: headless runs cannot approve agent consultations; use munchkin_search_issues/get_issue or note the open question in staging/munchkin_log_reply.",
         "Munchkin: explicit user approval required to consult another agent.",
     ),
 }
@@ -595,9 +593,10 @@ def _handle_pre_invocation(repo_root: Path, convo_id: str, cwd: str | None, payl
     if not inbox_items:
         return {}
     lines = ["Munchkin async consult replies received:"] + [
-        f"- Issue #{it.get('issue_id')} from {it.get('from_agent')}/{it.get('from_convo_id')}: {it.get('answer')} (transcript: {it.get('consult_file')})"
+        f"- Issue #{it.get('issue_id')} ({it.get('from_agent')}/{it.get('from_convo_id')}): {it.get('answer')}"
         for it in inbox_items
     ]
+    lines.append("Incorporate these replies into your task; call munchkin_get_issue(issue_id=...) if you need full issue/transcript context.")
     return {"injectSteps": [{"systemMessage": {"systemMessage": "\n".join(lines)}}]}
 
 
@@ -626,9 +625,9 @@ def _handle_pre_tool_use(repo_root: Path, convo_id: str, cwd: str | None, payloa
     if tool_name in FILE_WRITE_TOOLS:
         target = _extract_target_path(args, Path(cwd) if cwd else repo_root)
         if target is not None and _is_protected_path(target, repo_root):
-            resp = {"decision": "deny", "reason": "Munchkin: never edit .munchkin/ or .agents/plugins/munchkin/ directly; use munchkin_* MCP tools."}
+            resp = {"decision": "deny", "reason": 'Munchkin: never edit .munchkin/ or .agents/plugins/munchkin/ directly; use munchkin_* MCP tools (ServerName="munchkin_munchkin").'}
         elif not _has_staged_issues(repo_root, "agy", effective_convo):
-            resp = {"decision": "deny", "reason": "Munchkin edit lock: staged/ is empty for this conversation. Propose an issue with munchkin_create_issue and wait for :MunchkinStage."}
+            resp = {"decision": "deny", "reason": "Munchkin edit lock: staged/ is empty. Propose an issue via munchkin_create_issue(title, issue_summary, proposed_fix, user_message) and wait for :MunchkinStage."}
         elif target is not None:
             rel = _repo_relpath(target, repo_root)
             if not rel.startswith(".."):
@@ -636,15 +635,15 @@ def _handle_pre_tool_use(repo_root: Path, convo_id: str, cwd: str | None, payloa
                 if cols:
                     owners = ", ".join(f"#{c['id']} ({c['agent']}/{str(c.get('convo_id', ''))[:8]})" for c in cols)
                     if os.environ.get("MUNCHKIN_HEADLESS") == "1":
-                        return {"decision": "deny", "reason": f"Munchkin file collision (headless): '{rel}' is already touched by staged issue(s) {owners}."}
+                        return {"decision": "deny", "reason": f"Munchkin file collision (headless): skip '{rel}', already touched by staged issue(s) {owners}; inspect via munchkin_get_issue and note conflict in munchkin_update_staging."}
                     resp = {"decision": "ask", "reason": f"Munchkin file collision: '{rel}' is already touched by staged issue(s) {owners}. Confirm edit?"}
                     run_state = "awaiting_permission"
     elif tool_name == "run_command":
         cmd = str(args.get("CommandLine") or args.get("command") or "")
         if _commands_mutate_munchkin(cmd):
-            resp = {"decision": "deny", "reason": "Munchkin: never mutate .munchkin/ via shell commands; use munchkin_* MCP tools."}
+            resp = {"decision": "deny", "reason": "Munchkin: never mutate .munchkin/ or .agents/plugins/munchkin/ via shell; use munchkin_* MCP tools."}
         elif not _has_staged_issues(repo_root, "agy", effective_convo) and not is_readonly_shell(cmd):
-            resp = {"decision": "ask", "reason": "Munchkin edit lock active: confirm non-read-only shell command."}
+            resp = {"decision": "ask", "reason": "Munchkin edit lock active (staged/ is empty): confirm non-read-only shell command."}
             run_state = "awaiting_permission"
 
     _refresh_session(repo_root, convo_id, cwd, run_state, payload, state=st)
@@ -709,7 +708,7 @@ def _handle_stop(repo_root: Path, convo_id: str, cwd: str | None, payload: dict[
         and s.get("status") in {"awaiting_agent", "closing"}
     ]
     pending_assesses = [
-        (pkey, str(pinfo.get("target") or pkey))
+        (pkey, str(pinfo.get("target") or pkey), [str(f) for f in (pinfo.get("files") or [])])
         for pkey, pinfo in sorted((st.get("pending_assessments") or {}).items())
         if isinstance(pinfo, dict)
         and pinfo.get("agent") == "agy"
@@ -742,7 +741,7 @@ def _handle_stop(repo_root: Path, convo_id: str, cwd: str | None, payload: dict[
                     pr.pop(str(iid), None)
             pa = locked.get("pending_assessments")
             if isinstance(pa, dict):
-                for pkey, _ in pending_assesses:
+                for pkey, _, _ in pending_assesses:
                     pinfo = pa.get(pkey)
                     if isinstance(pinfo, dict) and pinfo.get("agent") == "agy" and pinfo.get("convo_id") == convo_id:
                         pa.pop(pkey, None)
@@ -756,19 +755,38 @@ def _handle_stop(repo_root: Path, convo_id: str, cwd: str | None, payload: dict[
         return {"decision": "allow"}
 
     prompts: list[str] = []
-    if missing:
-        prompts.append(f"update staging summary via munchkin_update_staging for issue(s) {', '.join(f'#{i}' for i in missing)}")
-    if missing_replies:
-        prompts.append(f"log your reply via munchkin_log_reply for issue(s) {', '.join(f'#{i}' for i in missing_replies)}")
+    if len(missing) == 1:
+        prompts.append(f"call munchkin_update_staging(issue_id={missing[0]}, staging=..., files_touched=[...])")
+    elif len(missing) >= 2:
+        miss_ids = ", ".join(f"#{i}" for i in missing)
+        prompts.append(f"call munchkin_update_staging(updates=[...]) for {miss_ids}")
+    if len(missing_replies) == 1:
+        prompts.append(f"call munchkin_log_reply(issue_id={missing_replies[0]}, message=...)")
+    elif len(missing_replies) >= 2:
+        rep_ids = ", ".join(f"#{i}" for i in missing_replies)
+        prompts.append(f"call munchkin_log_reply for issues {rep_ids}")
     if pending_assesses:
-        prompts.append(f"record assessment scores via munchkin_record_assessment for target(s) {', '.join(lbl for _, lbl in pending_assesses)}")
+        aparts: list[str] = []
+        for _, lbl, rem_files in pending_assesses:
+            if rem_files:
+                preview = ", ".join(rem_files[:8])
+                extra = f", +{len(rem_files) - 8} more" if len(rem_files) > 8 else ""
+                aparts.append(f"{lbl} ({len(rem_files)} remaining: {preview}{extra})")
+            else:
+                aparts.append(lbl)
+        joined_aparts = "; ".join(aparts)
+        prompts.append(f"call munchkin_record_assessment(entries=[...]) for {joined_aparts}")
     for sid, st_code in pending_ints:
         if st_code == "closing":
-            prompts.append(f"finalize interrogation {sid} via munchkin_interrogate_finish (do not ask more questions)")
+            prompts.append(f"call munchkin_interrogate_finish(session_id='{sid}', summary=...) (do not ask more questions)")
         else:
-            prompts.append(f"ask the next yes/no question via munchkin_interrogate_ask or finalize via munchkin_interrogate_finish for interrogation {sid}")
+            prompts.append(
+                f"call munchkin_interrogate_ask(session_id='{sid}', question=...) with ONE atomic yes/no question (then end your turn) "
+                f"or munchkin_interrogate_finish(session_id='{sid}', summary=...)"
+            )
     _refresh_session(repo_root, convo_id, cwd, "running", payload, state=st)
-    return {"decision": "continue", "reason": f"Munchkin: {' and '.join(prompts)} before ending your turn."}
+    joined_prompts = "; ".join(prompts)
+    return {"decision": "continue", "reason": f"Munchkin: {joined_prompts} before ending your turn."}
 
 
 def handle_hook(event_name: str, payload: dict[str, Any]) -> dict[str, Any]:

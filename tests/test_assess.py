@@ -110,9 +110,9 @@ class TestAssess(unittest.TestCase):
             self.assertEqual(src_row["kind"], "dir")
             self.assertEqual(src_row["total_files"], 3)
             self.assertEqual(src_row["assessed_files"], 2)
-            self.assertEqual(src_row["intent_score"], 80)  # avg(100 clamped, 60)
-            self.assertEqual(src_row["bug_confidence"], 60)  # avg(80, 40)
-            self.assertEqual(src_row["health_score"], 70)
+            self.assertEqual(src_row["intent_score"], 75)  # HM(100 clamped, 60)
+            self.assertEqual(src_row["bug_confidence"], 53)  # HM(80, 40)
+            self.assertEqual(src_row["health_score"], 62)  # HM(75, 53.33)
             self.assertFalse(src_row["stale"])
 
             src_view = store.get_assess_view(repo, "src")
@@ -225,6 +225,138 @@ class TestAssess(unittest.TestCase):
                 convo_id="c-assess",
             )
             self.assertEqual(store.read_state(repo).get("pending_assessments"), {})
+
+    def test_assess_chunking_freshness_lockfile_filter_and_calibration_warnings(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._setup_repo(td)
+            # Lockfiles & minified assets excluded in dir sweeps, still allowed when targeted explicitly
+            (repo / "package-lock.json").write_text('{"lockfileVersion": 3}\n', encoding="utf-8")
+            (repo / "dist.min.js").write_text("var a=1;\n", encoding="utf-8")
+            for i in range(42):
+                (repo / "src" / f"m{i:02d}.py").write_text(f"VAL_{i} = {i}\n", encoding="utf-8")
+
+            ok_pf = lambda *a: {"ok": True, "mode": "tmux"}
+            prompts: list[str] = []
+            ok_dp = lambda r, ag, cv, prompt, pf, recs: (prompts.append(prompt) or {"ok": True, "mode": "tmux"})
+
+            # 1. Lockfiles/minified excluded; >30 files uses chunking guidance & OMITS target=
+            start = store.start_assessment(
+                repo, targets=["src", "README.md"], agent="agy", convo_id="c-assess", preflight_fn=ok_pf, dispatch_fn=ok_dp
+            )
+            self.assertEqual(start["file_count"], 46)
+            self.assertNotIn("package-lock.json", prompts[-1])
+            self.assertNotIn("dist.min.js", prompts[-1])
+            self.assertNotIn("target='", prompts[-1])
+            self.assertIn("remaining_files", prompts[-1])
+            self.assertIn("<= 69", prompts[-1])
+            # Single-file explicit targeting still works for lockfiles
+            self.assertEqual(store._list_repo_files(repo, "package-lock.json"), ["package-lock.json"])
+
+            # 2. Incremental chunk recording without `target=` decrements pending cleanly and surfaces remaining files in Stop
+            chunk1 = [
+                {
+                    "path": fp,
+                    "intent_score": 80 + (idx % 5),
+                    "bug_confidence": 85 + (idx % 4),
+                    "summary": "Chunk 1",
+                    "intent_gaps": ["Why?"],
+                    "bug_risks": ["Edge"],
+                }
+                for idx, fp in enumerate(store._list_repo_files(repo, "src")[:15])
+            ]
+            rec1 = store.record_assessment(repo, entries=chunk1, agent="agy", convo_id="c-assess")
+            self.assertEqual(rec1["remaining_count"], 31)
+            self.assertEqual(len(rec1["remaining_files"]), 30)
+            self.assertNotIn("warnings", rec1)
+
+            stop_blk = hooks.handle_hook("Stop", {"workspacePaths": [str(repo)], "conversationId": "c-assess"})
+            self.assertEqual(stop_blk["decision"], "continue")
+            self.assertIn("remaining:", stop_blk["reason"])
+
+            # Uniform scores + missing gaps/risks (<90) trigger non-fatal calibration warnings
+            rest = [fp for fp in store._list_repo_files(repo, ".") if fp not in {e["path"] for e in chunk1}]
+            chunk2 = [
+                {"path": fp, "intent_score": 80, "bug_confidence": 85, "summary": "Uniform"}
+                for fp in rest
+            ]
+            rec2 = store.record_assessment(repo, entries=chunk2, agent="agy", convo_id="c-assess")
+            self.assertEqual(rec2["remaining_count"], 0)
+            self.assertTrue(len(rec2.get("warnings") or []) >= 2)
+            self.assertEqual(hooks.handle_hook("Stop", {"workspacePaths": [str(repo)], "conversationId": "c-assess"})["decision"], "allow")
+
+            # 3. Freshness skip: modify 1 file -> only that file scheduled; 100%-fresh dir falls back to full dir
+            (repo / "src" / "main.py").write_text("def main():\n    return 2\n", encoding="utf-8")
+            partial = store.start_assessment(repo, target="src", agent="agy", convo_id="c-assess", preflight_fn=ok_pf, dispatch_fn=ok_dp)
+            self.assertEqual(partial["file_count"], 1)
+            self.assertEqual(partial["skipped_fresh"], 44)
+            store.record_assessment(repo, entries=[{"path": "src/main.py", "intent_score": 92, "bug_confidence": 92, "summary": "Updated"}], agent="agy", convo_id="c-assess")
+
+            full_again = store.start_assessment(repo, target="src", agent="agy", convo_id="c-assess", preflight_fn=ok_pf, dispatch_fn=ok_dp)
+            self.assertEqual(full_again["file_count"], 45)
+            self.assertEqual(full_again["skipped_fresh"], 0)
+
+    def test_harmonic_mean_asymmetry_zero_veto_and_refactoring_invariance(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._setup_repo(td)
+            # 1. Per-file harmonic mean penalizes single-axis failures: HM(95, 15) = 26
+            store.record_assessment(
+                repo,
+                entries=[
+                    {"path": "src/main.py", "intent_score": 95, "bug_confidence": 15, "summary": "Broken impl", "bug_risks": ["crash"]},
+                    {"path": "src/util.py", "intent_score": 95, "bug_confidence": 95, "summary": "Solid"},
+                    {"path": "src/nested/deep.py", "intent_score": 95, "bug_confidence": 95, "summary": "Solid"},
+                    {"path": "README.md", "intent_score": 95, "bug_confidence": 95, "summary": "Solid"},
+                ],
+                agent="agy",
+                convo_id="c-hm",
+            )
+            main_eval = store.get_assess_view(repo, "src/main.py")["target_eval"]
+            self.assertEqual(main_eval["health_score"], 26)
+
+            # 2. Refactoring invariance: moving files under extra subfolder levels preserves root & src scores
+            #    (3 files at 95/95 + 1 file at 95/15 -> root intent=95, bug=41, health=57)
+            root_before = store.get_assess_view(repo, ".")["dir_eval"]
+            self.assertEqual(root_before["intent_score"], 95)
+            self.assertEqual(root_before["bug_confidence"], 41)
+            self.assertEqual(root_before["health_score"], 57)
+
+            # Move src/main.py & src/util.py into src/deep1/deep2/ without changing any scores
+            nested2 = repo / "src" / "deep1" / "deep2"
+            nested2.mkdir(parents=True)
+            (repo / "src" / "main.py").replace(nested2 / "main.py")
+            (repo / "src" / "util.py").replace(nested2 / "util.py")
+            store.record_assessment(
+                repo,
+                entries=[
+                    {"path": "src/deep1/deep2/main.py", "intent_score": 95, "bug_confidence": 15, "summary": "Broken impl", "bug_risks": ["crash"]},
+                    {"path": "src/deep1/deep2/util.py", "intent_score": 95, "bug_confidence": 95, "summary": "Solid"},
+                    {"path": "src/nested/deep.py", "intent_score": 95, "bug_confidence": 95, "summary": "Solid"},
+                    {"path": "README.md", "intent_score": 95, "bug_confidence": 95, "summary": "Solid"},
+                ],
+                agent="agy",
+                convo_id="c-hm",
+            )
+            # Clear stale old paths from assess.json so root compares identical 4 files across nesting
+            doc = store.read_assessments(repo)
+            doc["entries"].pop("src/main.py", None)
+            doc["entries"].pop("src/util.py", None)
+            atomic_write_text(store.assess_path(repo), json.dumps(doc, indent=2, sort_keys=True) + "\n")
+
+            root_after = store.get_assess_view(repo, ".")["dir_eval"]
+            self.assertEqual(root_after["intent_score"], root_before["intent_score"])
+            self.assertEqual(root_after["bug_confidence"], root_before["bug_confidence"])
+            self.assertEqual(root_after["health_score"], root_before["health_score"])
+
+            # 3. Zero veto propagates cleanly from leaf to ancestors
+            store.record_assessment(
+                repo,
+                entries=[{"path": "src/deep1/deep2/main.py", "intent_score": 95, "bug_confidence": 0, "summary": "Zero", "bug_risks": ["panic"]}],
+                agent="agy",
+                convo_id="c-hm",
+            )
+            self.assertEqual(store.get_assess_view(repo, "src/deep1/deep2/main.py")["target_eval"]["health_score"], 0)
+            self.assertEqual(store.get_assess_view(repo, "src")["dir_eval"]["health_score"], 0)
+            self.assertEqual(store.get_assess_view(repo, ".")["dir_eval"]["health_score"], 0)
 
 
 if __name__ == "__main__":

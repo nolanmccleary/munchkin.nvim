@@ -5,6 +5,7 @@ local M = {}
 local hl_cache_key = nil
 local hl_au_ready = false
 local cmp_ft_done = false
+local NS_RAIL = vim.api.nvim_create_namespace("MunchkinBoxRail")
 
 local TAB_COLORS = {
   issues = function(o) return o.color_pending or "#6366f1" end,
@@ -341,6 +342,23 @@ function M.capture_snapshot(lines, hls, header_line, footer_line)
   }
 end
 
+function M.apply_box_rails(buf, start_line, end_line)
+  if not M.valid_buf(buf) then
+    return
+  end
+  vim.api.nvim_buf_clear_namespace(buf, NS_RAIL, 0, -1)
+  if not start_line or not end_line or start_line > end_line then
+    return
+  end
+  for r = start_line - 1, end_line - 1 do
+    pcall(vim.api.nvim_buf_set_extmark, buf, NS_RAIL, r, 0, {
+      virt_text = { { "  │ ", "MunchkinBorder" } },
+      virt_text_pos = "inline",
+      right_gravity = false,
+    })
+  end
+end
+
 function M.sync_editable(buf, ns, snap, needle, fallback_text, on_update)
   local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
   local p_len, s_len = #snap.prefix, #snap.suffix
@@ -362,7 +380,9 @@ function M.sync_editable(buf, ns, snap, needle, fallback_text, on_update)
     for i = p_len + 1, #lines - s_len do
       table.insert(body, lines[i])
     end
-    on_update(table.concat(body, "\n"), p_len, #lines - s_len, false)
+    local msg_end = #lines - s_len
+    M.apply_box_rails(buf, p_len + 1, msg_end)
+    on_update(table.concat(body, "\n"), p_len, msg_end, false)
     return
   end
 
@@ -408,6 +428,7 @@ function M.sync_editable(buf, ns, snap, needle, fallback_text, on_update)
     })
   end
   M._apply_extmarks(buf, ns, rebuilt, all_hls, { suffix_from_row = footer_row - 1 })
+  M.apply_box_rails(buf, p_len + 1, p_len + #body)
   on_update(table.concat(body, "\n"), p_len, p_len + #body, true)
 end
 

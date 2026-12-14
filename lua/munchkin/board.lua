@@ -154,6 +154,7 @@ local function render_rhs(opts)
 
     vim.api.nvim_buf_set_lines(S.rhs_buf, 0, -1, false, b.lines)
     b:flush(S.rhs_buf, NS_RHS)
+    ui.apply_box_rails(S.rhs_buf, nil, nil)
     vim.bo[S.rhs_buf].modifiable = false
     S.rhs_zones, S.rhs_snapshot = nil, nil
     S.suppress_sync = false
@@ -250,6 +251,7 @@ local function render_rhs(opts)
 
     vim.api.nvim_buf_set_lines(S.rhs_buf, 0, -1, false, b.lines)
     b:flush(S.rhs_buf, NS_RHS)
+    ui.apply_box_rails(S.rhs_buf, nil, nil)
 
     S.rhs_zones = { issue_id = iss.id, expanded = false, primary_line = primary_line, convo_line = convo_line, drop_line = drop_line }
     S.rhs_snapshot = nil
@@ -310,6 +312,7 @@ local function render_rhs(opts)
 
   vim.api.nvim_buf_set_lines(S.rhs_buf, 0, -1, false, b.lines)
   b:flush(S.rhs_buf, NS_RHS, { suffix_from_row = input_footer - 1 })
+  ui.apply_box_rails(S.rhs_buf, input_start, input_end)
 
   S.rhs_zones = {
     issue_id = iss.id,

@@ -102,6 +102,7 @@ local function render()
 
   vim.api.nvim_buf_set_lines(S.buf, 0, -1, false, b.lines)
   b:flush(S.buf, NS, { suffix_from_row = msg_footer - 1 })
+  ui.apply_box_rails(S.buf, msg_start, msg_end)
 
   S.zones = {
     agent_start_line = agent_start,

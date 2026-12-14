@@ -59,9 +59,11 @@ and local AI coding agents (starting with Antigravity `agy`).
 :MunchkinClear[!]       Destroy `.munchkin/` and plugin artifacts cleanly.
 
                                                             *:MunchkinRestart*
-:MunchkinRestart[!]     Refresh `.agents/plugins/munchkin/`, hot-reload any
-                        running MCP server(s) in-place (or `SIGTERM` with `!`),
-                        and restart the Neovim filesystem watcher.
+:MunchkinRestart[!]     Refresh `.agents/plugins/munchkin/` (when changed),
+                        hot-reload any running MCP server(s) in-place (servers
+                        also auto-reload on source edits), and restart the
+                        Neovim filesystem watcher. Only use `!` (`SIGTERM`)
+                        to clean up orphaned processes (never during live `agy`).
 
                                                              *:MunchkinStatus*
 :MunchkinStatus         Display initialization state, counts, and sessions.
@@ -72,13 +74,37 @@ and local AI coding agents (starting with Antigravity `agy`).
                         press `<CR>` to kick it to the agent to spec out via
                         `munchkin_create_issue`.
 
-                                                             *:MunchkinIssues*
+                                                         *:MunchkinInterrogate*
+:MunchkinInterrogate [{id}]
+                        Open the adaptive yes/no interrogation modal (max 20
+                        questions; `y`/`n`/`e` note/`q` stop early & save/
+                        `X` force-abort).
+                        Without `{id}`, picks an agent session and evolves
+                        `.munchkin/intent.yaml` (confirming discard of any
+                        obsolete entries); with `{id}`, refines that issue's
+                        convo transcript and YAML spec. Also mapped to `i` on
+                        the `:MunchkinBoard` LHS list.
+
+                                                              *:MunchkinAssess*
+:MunchkinAssess [-i] [{path}]
+                        Evaluate intent clarity and bug confidence across the
+                        repo (default), a folder recursively, or a single file,
+                        storing scores and hashes in `.munchkin/assess.json`.
+                        With `-i`, opens the cached two-pane tree health
+                        explorer without auto-dispatching (`<CR>` fold/focus,
+                        `\`/`<Left>` parent, `<Right>` expand/child, `<Space>`
+                        queue toggle `[x]`, `a` queue all, `c` submit queued
+                        batch, `i` interrogate gaps, `m` switch model/agent,
+                        `o` open file).
+
+                                                              *:MunchkinIssues*
 :MunchkinIssues [tab]   Open the two-pane interactive issue UI (LHS columns
                         `pending`/`staged`/`fixed` via `<Left>`/`<Right>`,
                         `<Space>` queue shorthand for `[ ] Stage`/`Approve`/
                         `Re-stage`, `<CR>` opens RHS card with an inline
                         expandable `Conversation` section to scroll history &
-                        send messages via `<CR>`, `c` batched submit).
+                        send messages via `<CR>`, `c` batched submit,
+                        `i` interrogate selected issue).
 
                                                               *:MunchkinBoard*
 :MunchkinBoard          Alias for `:MunchkinIssues`.
@@ -119,6 +145,10 @@ Local stdio MCP tools exposed to agents:
   - `munchkin_ask_agent`
   - `munchkin_reply_consult`
   - `munchkin_log_reply`
+  - `munchkin_get_intent`
+  - `munchkin_interrogate_ask`
+  - `munchkin_interrogate_finish`
+  - `munchkin_record_assessment`
 
 Antigravity (`agy`) hook events enforced via `hooks.json`:
   - `SessionStart`

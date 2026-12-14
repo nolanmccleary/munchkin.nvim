@@ -48,6 +48,15 @@ class TestHooksAndTransport(unittest.TestCase):
         pf_refuse = transport.preflight_target(self.repo, "agy", "c-live", st)
         self.assertFalse(pf_refuse["ok"])
 
+        # Registered session with pid=None must not raise TypeError in preflight or _pid_alive
+        self.assertFalse(store._pid_alive(None))
+        self.assertFalse(store._pid_alive(False))
+        store.register_session(self.repo, "agy", "c-nopid", terminal="tmux", window_id="%9", run_state="idle")
+        st_nopid = store.read_state(self.repo)
+        pf_nopid = transport.preflight_target(self.repo, "agy", "c-nopid", st_nopid)
+        self.assertTrue(pf_nopid["ok"])
+        self.assertEqual(pf_nopid["mode"], "headless")
+
         # Branch 1: live PID + controllable tmux adapter -> live
         store.register_session(
             self.repo, "agy", "c-tmux", pid=os.getpid(), terminal="tmux", window_id="%9", run_state="idle"
@@ -314,6 +323,16 @@ class TestHooksAndTransport(unittest.TestCase):
                 )
         self.assertFalse(res["ok"])
         self.assertIn("--settings", captured["cmd"])
+        settings_idx = captured["cmd"].index("--settings") + 1
+        allowed_tools = json.loads(captured["cmd"][settings_idx])["permissions"]["allow"]
+        self.assertIn("mcp(munchkin_munchkin/munchkin_get_intent)", allowed_tools)
+        self.assertIn("mcp(munchkin_munchkin/munchkin_record_assessment)", allowed_tools)
+        expected_non_gated = {
+            t["name"].removeprefix("munchkin_")
+            for t in mcp_server.TOOLS
+            if t["name"] not in hooks._GATED_MCP_TOOLS
+        }
+        self.assertTrue(expected_non_gated.issubset(set(transport._HEADLESS_ALLOW_TOOLS)))
         self.assertEqual(captured["env"].get("MUNCHKIN_HEADLESS"), "1")
         self.assertNotIn("TMUX", captured["env"])
         self.assertNotIn("ANTIGRAVITY_CONVERSATION_ID", captured["env"])
@@ -455,6 +474,136 @@ class TestHooksAndTransport(unittest.TestCase):
         hooks.handle_hook("PreInvocation", {**base, "invocationNum": 2})
         stop_enforce = hooks.handle_hook("Stop", base)
         self.assertEqual(stop_enforce["decision"], "continue")
+
+    def test_shell_guard_bypasses_bg_continuation_stop_retry_cleanup_and_adapters(self):
+        with mock.patch.dict(os.environ, {"TMUX": "/tmp/tmux-1/default,1,0", "TMUX_PANE": "%9"}):
+            hooks.handle_hook("SessionStart", {"workspacePaths": [str(self.repo)], "conversationId": "c-hard"})
+
+        base = {"workspacePaths": [str(self.repo)], "conversationId": "c-hard"}
+
+        # Wrapper / dangerous tool flag bypasses blocked; quoted alternation & exclusion allowed
+        bypass_cmds = [
+            "env rm -rf .munchkin",
+            "command rm -rf .munchkin/x",
+            "kitten @ send-text -- .munchkin",
+            "fd -e yaml -x rm .munchkin",
+            "yq -i '.version = 2' .munchkin/.state.json",
+            "find . -fprint .munchkin/out.txt",
+            "rg --pre sh .munchkin",
+            "sed -i '' 's/a/b/' .munchkin/.state.json",
+        ]
+        for cmd in bypass_cmds:
+            res = hooks.handle_hook(
+                "PreToolUse",
+                {**base, "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}},
+            )
+            self.assertEqual(res["decision"], "deny", f"Expected deny for bypass {cmd!r}, got {res}")
+
+        for ok_cmd in ('rg "foo|bar" src/', "find . -not -path './.munchkin*'"):
+            res = hooks.handle_hook(
+                "PreToolUse",
+                {**base, "toolCall": {"name": "run_command", "args": {"CommandLine": ok_cmd}}},
+            )
+            self.assertEqual(res["decision"], "allow", f"Expected allow for {ok_cmd!r}, got {res}")
+
+        # PostToolUse transitions awaiting_permission -> running
+        with store._locked_state(self.repo) as st:
+            st["sessions"]["agy:c-hard"]["run_state"] = "awaiting_permission"
+        hooks.handle_hook(
+            "PostToolUse",
+            {**base, "toolCall": {"name": "read_file", "args": {"Path": str(self.repo / "a.py")}}},
+        )
+        self.assertEqual(store.read_state(self.repo)["sessions"]["agy:c-hard"]["run_state"], "running")
+
+        # bg_task_awaits survives continuation PreInvocation (invocationNum > 1), cleared on invocationNum == 1
+        rec = store.create_issue(self.repo, "agy", "c-hard", "BG Test", "S", "F")
+        store.stage_issues(self.repo, [rec.id], False, lambda *a: {"ok": True, "mode": "headless"}, lambda *a: {"ok": True})
+        with store._locked_state(self.repo) as st:
+            st.setdefault("bg_task_awaits", {})["agy:c-hard"] = True
+
+        hooks.handle_hook("PreInvocation", {**base, "invocationNum": 3})
+        self.assertTrue(store.read_state(self.repo)["bg_task_awaits"].get("agy:c-hard"))
+        hooks.handle_hook("PreInvocation", {**base, "invocationNum": 1})
+        self.assertNotIn("agy:c-hard", store.read_state(self.repo).get("bg_task_awaits", {}))
+
+        # Stop keeps run_state="running" while returning continue, and clears owned pending keys at MAX_STOP_RETRIES
+        stop1 = hooks.handle_hook("Stop", base)
+        self.assertEqual(stop1["decision"], "continue")
+        self.assertEqual(store.read_state(self.repo)["sessions"]["agy:c-hard"]["run_state"], "running")
+
+        for _ in range(hooks.MAX_STOP_RETRIES):
+            hooks.handle_hook("Stop", base)
+        st_after = store.read_state(self.repo)
+        self.assertNotIn(str(rec.id), st_after["pending_updates"])
+        self.assertEqual(st_after["sessions"]["agy:c-hard"]["run_state"], "idle")
+
+        # Terminal adapters + socket superseded check + STALE_BUSY_TTL_SECONDS + headless flock
+        with mock.patch("munchkin.transport.subprocess.run") as mrun, mock.patch("munchkin.transport.pid_alive", return_value=True):
+            mrun.return_value = subprocess.CompletedProcess([], 0, stdout="%9\tbash\t12345\t/dev/ttys001\n", stderr="")
+            self.assertFalse(transport.TmuxAdapter().is_alive({"agent": "agy", "window_id": "%9"}))
+            mrun.return_value = subprocess.CompletedProcess([], 0, stdout="%9\tagy\t12345\t/dev/ttys001\n", stderr="")
+            with mock.patch("munchkin.transport._read_ps_fg_table", return_value={12345: (100, 12345, 12345, "T", "agy")}):
+                self.assertFalse(transport.TmuxAdapter().is_alive({"agent": "agy", "window_id": "%9", "pid": 12345}))
+            with mock.patch("munchkin.transport._read_ps_fg_table", return_value={12345: (100, 12345, 12345, "S+", "agy")}):
+                self.assertTrue(transport.TmuxAdapter().is_alive({"agent": "agy", "window_id": "%9", "pid": 12345}))
+
+            kitty_tabs = json.dumps([
+                {"tabs": [{"windows": [{"id": 7, "foreground_processes": [{"cmdline": None, "pid": 111}, {"cmdline": ["agy", "--cli"], "pid": 4321}]}]}]}
+            ])
+            mrun.return_value = subprocess.CompletedProcess([], 0, stdout=kitty_tabs, stderr="")
+            self.assertTrue(transport.KittyAdapter().is_alive({"agent": "agy", "window_id": "7"}))
+
+            wez_panes = json.dumps([{"pane_id": 0, "foreground_process_name": "/usr/local/bin/agy"}])
+            mrun.return_value = subprocess.CompletedProcess([], 0, stdout=wez_panes, stderr="")
+            self.assertTrue(transport.WezTermAdapter().is_alive({"agent": "agy", "window_id": "0"}))
+
+        old_sess = {
+            "agent": "agy",
+            "convo_id": "old",
+            "terminal": "tmux",
+            "window_id": "%9",
+            "tmux_socket": "/tmp/s1",
+            "updated_at": 100.0,
+        }
+        with mock.patch("munchkin.transport.pid_alive", return_value=True):
+            self.assertFalse(
+                transport._session_superseded_in_window(
+                    old_sess,
+                    {
+                        "agy:old": old_sess,
+                        "agy:new": {"agent": "agy", "convo_id": "new", "terminal": "tmux", "window_id": "%9", "tmux_socket": "/tmp/s2", "pid": 54321, "updated_at": 200.0},
+                    },
+                )
+            )
+            self.assertTrue(
+                transport._session_superseded_in_window(
+                    old_sess,
+                    {
+                        "agy:old": old_sess,
+                        "agy:new": {"agent": "agy", "convo_id": "new", "terminal": "tmux", "window_id": "%9", "tmux_socket": "/tmp/s1", "pid": 54321, "updated_at": 200.0},
+                    },
+                )
+            )
+
+        # STALE_BUSY_TTL_SECONDS expires ancient running state during preflight
+        store.register_session(self.repo, "agy", "c-ttl", terminal="tmux", window_id="%9", run_state="running")
+        with store._locked_state(self.repo) as st:
+            st["sessions"]["agy:c-ttl"]["updated_at"] = 1.0
+        with mock.patch("munchkin.transport._is_headless_busy", return_value=False), mock.patch.object(
+            transport.TmuxAdapter, "is_alive", return_value=True
+        ):
+            pf = transport.preflight_target(self.repo, "agy", "c-ttl", store.read_state(self.repo))
+        self.assertTrue(pf["ok"])
+
+        # Headless dispatch flock releases lock and captures partial stdout on TimeoutExpired
+        with mock.patch(
+            "munchkin.transport.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(["agy"], 5, output="partial-out", stderr="partial-err"),
+        ):
+            dp = transport.dispatch_target(self.repo, "agy", "c-flock", "hello", {"ok": True, "mode": "headless"}, [])
+        self.assertFalse(dp["ok"])
+        self.assertIn("timed out", dp["error"].lower())
+        self.assertIn("partial-out", Path(dp["log_file"]).read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

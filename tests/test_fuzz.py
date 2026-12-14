@@ -18,7 +18,14 @@ if PYTHON_DIR not in sys.path:
     sys.path.insert(0, PYTHON_DIR)
 
 from munchkin import hooks, mcp_server, store  # noqa: E402
-from munchkin.yaml_io import atomic_write_text, dumps_issue_yaml, loads_issue_yaml, slugify  # noqa: E402
+from munchkin.yaml_io import (  # noqa: E402
+    atomic_write_text,
+    dumps_intent_yaml,
+    dumps_issue_yaml,
+    loads_intent_yaml,
+    loads_issue_yaml,
+    slugify,
+)
 
 SEED = int(os.environ.get("MUNCHKIN_FUZZ_SEED", "42"))
 SCALE = max(1, int(os.environ.get("MUNCHKIN_FUZZ_SCALE", "1")))
@@ -35,6 +42,10 @@ FUZZED_MCP_TOOLS = (
     "munchkin_ask_agent",
     "munchkin_reply_consult",
     "munchkin_log_reply",
+    "munchkin_get_intent",
+    "munchkin_interrogate_ask",
+    "munchkin_interrogate_finish",
+    "munchkin_record_assessment",
 )
 
 FUZZED_HOOK_EVENTS = (
@@ -90,6 +101,22 @@ class TestFuzz(unittest.TestCase):
             raw = "\n".join(rng.choice(_YAML_TOKENS + [":", "  - ", "key: |", "bad: [unclosed"]) for _ in range(rng.randint(1, 12)))
             res = loads_issue_yaml(raw)
             self.assertIsInstance(res, dict)
+
+        for j in range(20 * SCALE):
+            intent_doc = {
+                "next_intent_id": j + 5,
+                "entries": [
+                    {
+                        "id": idx + 1,
+                        "topic": (_rand_text(rng, 2).replace("\n", " ").strip() or "general"),
+                        "statement": _rand_text(rng, 5).rstrip("\n"),
+                        "source_convo": f"agy:c{idx}",
+                        "updated_at": "2026-12-13 18:20",
+                    }
+                    for idx in range(rng.randint(0, 4))
+                ],
+            }
+            self.assertEqual(loads_intent_yaml(dumps_intent_yaml(intent_doc)), intent_doc)
 
     def test_fuzz_shell_guard_and_hooks(self):
         rng = random.Random(SEED + 1)
@@ -188,6 +215,10 @@ class TestFuzz(unittest.TestCase):
                         "munchkin_ask_agent": {"issue_id": iid, "target_agent": "agy", "target_convo_id": "c-other", "question": "q?", "caller_convo_id": "c-fuzz"},
                         "munchkin_reply_consult": {"issue_id": iid, "reply_to_agent": "agy", "reply_to_convo_id": "c-fuzz", "answer": "a!", "responder_convo_id": "c-other"},
                         "munchkin_log_reply": {"issue_id": iid, "message": f"reply {i}", "user_message": "terminal question" if i % 2 == 0 else None},
+                        "munchkin_get_intent": {},
+                        "munchkin_interrogate_ask": {"session_id": "missing-fuzz", "question": "Proceed?"},
+                        "munchkin_interrogate_finish": {"session_id": "missing-fuzz", "summary": "Done"},
+                        "munchkin_record_assessment": {"entries": [{"path": ".", "intent_score": 75, "bug_confidence": 80, "summary": "Fuzz"}]},
                     }
                     # Keep consults within round cap and avoid deleting main seeded issue
                     if tname in {"munchkin_ask_agent", "munchkin_drop_issue"}:
@@ -202,6 +233,25 @@ class TestFuzz(unittest.TestCase):
                 # Malformed method returns JSON-RPC error cleanly
                 err_resp = mcp_server.handle_rpc_message(repo, {"jsonrpc": "2.0", "id": 999, "method": "no/such"})
                 self.assertIn("error", err_resp)
+
+                # Adversarial MCP frames, non-dict params, bool IDs, string-as-list, path traversal
+                adversarial_frames = [
+                    [],
+                    123,
+                    "str",
+                    None,
+                    {"jsonrpc": "2.0", "id": 1001, "method": "tools/call", "params": "bad"},
+                    {"jsonrpc": "2.0", "id": 1002, "method": "tools/call", "params": {"name": "munchkin_get_issue", "arguments": "bad"}},
+                    {"jsonrpc": "2.0", "id": 1003, "method": "tools/call", "params": {"name": "munchkin_get_issue", "arguments": {"issue_id": True}}},
+                    {"jsonrpc": "2.0", "id": 1004, "method": "tools/call", "params": {"name": "munchkin_update_staging", "arguments": {"issue_id": rec.id, "staging": "s", "files_touched": "a.py"}}},
+                    {"jsonrpc": "2.0", "id": 1005, "method": "tools/call", "params": {"name": "munchkin_create_issue", "arguments": {"title": "T", "issue_summary": "S", "proposed_fix": "P", "agent": "../evil", "convo_id": "a/b"}}},
+                    {"jsonrpc": "2.0", "id": 1006, "method": "tools/call", "params": {"name": "munchkin_interrogate_ask", "arguments": {"session_id": "s1", "question": "Q?", "superseded_ids": "123"}}},
+                    {"jsonrpc": "2.0", "id": 1007, "method": "tools/call", "params": {"name": "munchkin_record_assessment", "arguments": {"entries": [{"path": "app.py", "intent_score": 80, "bug_confidence": 80, "summary": "ok", "intent_gaps": "not_a_list"}]}}},
+                ]
+                for frame in adversarial_frames:
+                    aresp = mcp_server.handle_rpc_message(repo, frame)
+                    self.assertIsInstance(aresp, dict)
+                    self.assertTrue("error" in aresp or aresp.get("result", {}).get("isError") is True)
             finally:
                 mcp_server.transport.preflight_target = orig_pf
                 mcp_server.transport.dispatch_target = orig_dp
@@ -211,14 +261,20 @@ class TestFuzz(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
             subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
             store.init_env(repo, Path(REPO_ROOT))
             ok_pf = lambda *a: {"ok": True, "mode": "headless"}
             ok_dp = lambda *a: {"ok": True, "mode": "headless"}
             convos = [("agy", "c1"), ("agy", "c2"), ("claude", "cl1")]
 
-            for step in range(80 * SCALE):
+            ops = [
+                "create", "stage", "process", "update_staging", "sync_comments",
+                "approve", "reopen", "transfer", "ask_reply", "chat", "drop",
+                "interrogate", "assess", "pause_resume", "rm_reconcile",
+            ]
+            for step in range(90 * SCALE):
                 recs = store.scan_issues(repo)
-                op = rng.choice(["create", "stage", "process", "update_staging", "sync_comments", "approve", "reopen", "transfer", "pause_resume", "rm_reconcile"])
+                op = rng.choice(ops)
                 if op == "create" or not recs:
                     ag, cv = rng.choice(convos)
                     store.create_issue(repo, ag, cv, f"Issue {step}", f"Sum {step}", f"Fix {step}")
@@ -260,6 +316,44 @@ class TestFuzz(unittest.TestCase):
                     pick = rng.choice(recs)
                     ag, cv = rng.choice(convos)
                     store.transfer_issue(repo, pick.id, ag, cv)
+                elif op == "ask_reply":
+                    cand = [r for r in recs if r.bucket in {"issues", "staged"}]
+                    if cand:
+                        st_now = store.read_state(repo)
+                        open_consults = st_now.get("consults", {}).get("open_awaits", {})
+                        rounds = st_now.get("consults", {}).get("rounds", {})
+                        if not open_consults:
+                            eligible = [r for r in cand if int(rounds.get(str(r.id), 0) or 0) < store.MAX_CONSULT_ROUNDS]
+                            if eligible:
+                                pick = rng.choice(eligible)
+                                store.ask_agent(repo, pick.id, "agy", "c1", "agy", "c2", f"Q {step}?", ok_pf, ok_dp)
+                        else:
+                            caller_sk, awaited = next(iter(open_consults.items()))
+                            if awaited:
+                                caller_ag, caller_cv = caller_sk.split(":", 1)
+                                store.reply_consult(repo, int(awaited[0]), "agy", "c2", caller_ag, caller_cv, f"A {step}", ok_pf, ok_dp)
+                elif op == "chat":
+                    cand = [r for r in recs if r.bucket in {"issues", "staged"}]
+                    if cand:
+                        pick = rng.choice(cand)
+                        store.chat_issue(repo, pick.id, f"Chat {step}", ok_pf, ok_dp)
+                elif op == "drop":
+                    if len(recs) > 2:
+                        pick = rng.choice(recs)
+                        store.drop_issues(repo, [pick.id])
+                elif op == "interrogate":
+                    st_now = store.read_state(repo)
+                    active_sids = [
+                        sid
+                        for sid, sdata in (st_now.get("interrogations") or {}).items()
+                        if isinstance(sdata, dict) and sdata.get("status") not in {"done", "aborted"}
+                    ]
+                    if active_sids:
+                        store.stop_interrogation(repo, session_id=active_sids[0], preflight_fn=ok_pf, dispatch_fn=ok_dp, force=True)
+                    else:
+                        store.start_interrogation(repo, issue_id=None, agent="agy", convo_id="c1", preflight_fn=ok_pf, dispatch_fn=ok_dp)
+                elif op == "assess":
+                    store.record_assessment(repo, entries=[{"path": "app.py", "intent_score": 80, "bug_confidence": 85, "summary": f"S{step}"}], agent="agy", convo_id="c1")
                 elif op == "pause_resume":
                     store.pause_env(repo)
                     store.resume_env(repo)

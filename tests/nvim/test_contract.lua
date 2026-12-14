@@ -4,10 +4,12 @@ return function(T)
 
   local EXPECTED_USER_CMDS = {
     MunchkinApprove = true,
+    MunchkinAssess = true,
     MunchkinBoard = true,
     MunchkinClear = true,
     MunchkinDiff = true,
     MunchkinInit = true,
+    MunchkinInterrogate = true,
     MunchkinIssue = true,
     MunchkinIssues = true,
     MunchkinPause = true,

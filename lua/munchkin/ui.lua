@@ -85,20 +85,22 @@ function M.configure_win(win, overrides)
   if not M.valid_win(win) then
     return
   end
-  local wo = vim.wo[win]
-  pcall(function()
-    wo.number = false
-    wo.relativenumber = false
-    wo.signcolumn = "no"
-    wo.foldcolumn = "0"
-    wo.colorcolumn = ""
-    wo.spell = false
-    wo.list = false
-    wo.fillchars = "eob: "
-    for k, v in pairs(overrides or {}) do
-      wo[k] = v
-    end
-  end)
+  local base_opts = {
+    number = false,
+    relativenumber = false,
+    signcolumn = "no",
+    foldcolumn = "0",
+    colorcolumn = "",
+    spell = false,
+    list = false,
+    fillchars = "eob: ",
+  }
+  for k, v in pairs(overrides or {}) do
+    base_opts[k] = v
+  end
+  for k, v in pairs(base_opts) do
+    pcall(vim.api.nvim_set_option_value, k, v, { scope = "local", win = win })
+  end
 end
 
 function M.guard_win_chrome(buf, get_win, overrides, on_enter)
@@ -121,9 +123,13 @@ function M.guard_win_chrome(buf, get_win, overrides, on_enter)
 end
 
 function M.create_scratch_buf(name, ft, on_setup)
-  local existing = vim.fn.bufnr(name)
-  if existing ~= -1 and M.valid_buf(existing) then
-    pcall(vim.api.nvim_buf_delete, existing, { force = true })
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if M.valid_buf(b) then
+      local bname = vim.api.nvim_buf_get_name(b)
+      if bname == name or (not name:find("://", 1, true) and bname:sub(-#name - 1) == "/" .. name) then
+        pcall(vim.api.nvim_buf_delete, b, { force = true })
+      end
+    end
   end
   local buf = vim.api.nvim_create_buf(false, true)
   vim.bo[buf].buftype = "nofile"
@@ -142,7 +148,7 @@ local function str_w(s)
 end
 
 function M.clip_display(str, max_w)
-  local s = tostring(str or "")
+  local s = tostring(str or ""):gsub("\r?\n", " "):gsub("\r", " "):gsub("\t", "  ")
   if max_w <= 0 then
     return ""
   end
@@ -154,21 +160,25 @@ function M.clip_display(str, max_w)
     return "…"
   end
   local limit = max_w - 1
-  if #s == sw then
+  if s:match("^[ -~]*$") then
     return s:sub(1, limit) .. "…"
   end
   local pos = vim.str_utf_pos(s)
-  local acc, cut = 0, 0
+  local cut = 0
   for i = 1, #pos do
-    local b0 = pos[i]
     local b1 = pos[i + 1] and (pos[i + 1] - 1) or #s
-    local cw = str_w(s:sub(b0, b1))
-    if acc + cw > limit then
+    local w = str_w(s:sub(1, b1))
+    if w > limit then
       break
     end
-    acc, cut = acc + cw, b1
+    cut = b1
   end
-  return (cut > 0 and s:sub(1, cut) or "") .. "…"
+  local head = cut > 0 and s:sub(1, cut) or ""
+  -- Do not leave a dangling trailing ZWJ (U+200D) if a ZWJ sequence was clipped mid-join.
+  if head:sub(-3) == "\226\128\141" then
+    head = head:sub(1, -4)
+  end
+  return head .. "…"
 end
 
 function M.pad_display(str, target_w)
@@ -191,35 +201,38 @@ function M.wrap_text(text, max_w)
       local bullet = rest:match("^([-*•]%s+)") or rest:match("^(%d+[.)]%s+)") or ""
       local first_prefix = indent .. bullet
       local cont_prefix = indent .. string.rep(" ", str_w(bullet))
-      if str_w(cont_prefix) >= width - 8 then
-        first_prefix, cont_prefix = "", "  "
+      local body_text = rest:sub(#bullet + 1)
+      if bullet ~= "" and str_w(first_prefix) >= width - 4 then
+        first_prefix, cont_prefix, body_text = "", "  ", clean:gsub("^%s+", "")
+      elseif str_w(cont_prefix) >= width - 8 then
+        cont_prefix = "  "
       end
-      local cur, cur_w = first_prefix, str_w(first_prefix)
-      local base_w = cur_w
+      local cur = first_prefix
       local has_word = false
-      for w in rest:sub(#bullet + 1):gmatch("%S+") do
+      for w in body_text:gmatch("%S+") do
         has_word = true
-        local ww = str_w(w)
-        local sep = (cur_w == base_w and (cur == first_prefix or cur == cont_prefix or cur == "")) and "" or " "
-        if cur_w + #sep + ww <= width then
-          cur, cur_w = cur .. sep .. w, cur_w + #sep + ww
+        local empty_line = (cur == first_prefix or cur == cont_prefix or cur == "")
+        local sep = empty_line and "" or " "
+        local candidate = cur .. sep .. w
+        if str_w(candidate) <= width then
+          cur = candidate
         else
-          if cur ~= "" and cur ~= first_prefix and cur ~= cont_prefix then
+          if not empty_line then
             table.insert(out, cur)
-            cur, cur_w, base_w = cont_prefix, str_w(cont_prefix), str_w(cont_prefix)
+            cur = cont_prefix
           end
-          if cur_w + ww <= width then
-            cur, cur_w = cur .. w, cur_w + ww
+          if str_w(cur .. w) <= width then
+            cur = cur .. w
           else
             local pos = vim.str_utf_pos(w)
             for i = 1, #pos do
               local ch = w:sub(pos[i], pos[i + 1] and (pos[i + 1] - 1) or #w)
-              local cw = str_w(ch)
-              if cur_w + cw > width and cur ~= "" and cur ~= cont_prefix then
+              local joined = cur .. ch
+              if str_w(joined) > width and cur ~= "" and cur ~= cont_prefix then
                 table.insert(out, cur)
-                cur, cur_w = cont_prefix .. ch, str_w(cont_prefix) + cw
+                cur = cont_prefix .. ch
               else
-                cur, cur_w = cur .. ch, cur_w + cw
+                cur = joined
               end
             end
           end
@@ -387,18 +400,47 @@ function M.sync_editable(buf, ns, snap, needle, fallback_text, on_update)
   end
 
   local h_idx, f_idx
-  for i, ln in ipairs(lines) do
-    if not h_idx and ln:find(needle, 1, true) then
+  local start_search = math.max(1, math.min(#lines, p_len))
+  for i = start_search, #lines do
+    if lines[i]:find(needle, 1, true) then
       h_idx = i
-    elseif h_idx and ln:find("└─", 1, true) then
+      break
+    end
+  end
+  if not h_idx then
+    for i = 1, start_search - 1 do
+      if lines[i]:find(needle, 1, true) then
+        h_idx = i
+        break
+      end
+    end
+  end
+  local end_search = math.max(1, #lines - math.max(0, s_len - 1))
+  local min_foot = (h_idx and h_idx + 1) or 1
+  for i = end_search, min_foot, -1 do
+    if lines[i]:find("└─", 1, true) then
       f_idx = i
       break
     end
   end
   local body = {}
   if h_idx and f_idx then
+    local expected_hdr = snap.prefix[p_len] or ""
+    if expected_hdr ~= "" and #lines[h_idx] > #expected_hdr and lines[h_idx]:sub(1, #expected_hdr) == expected_hdr then
+      table.insert(body, lines[h_idx]:sub(#expected_hdr + 1))
+    end
     for i = h_idx + 1, f_idx - 1 do
       table.insert(body, lines[i])
+    end
+    local foot_line = lines[f_idx]
+    local fp = foot_line:find("  └─", 1, true) or foot_line:find("└─", 1, true)
+    if fp and fp > 1 then
+      local tail_frag = foot_line:sub(1, fp - 1)
+      if #body > 0 then
+        body[#body] = body[#body] .. tail_frag
+      else
+        table.insert(body, tail_frag)
+      end
     end
     if #body == 0 then body = { "" } end
   else
@@ -443,7 +485,7 @@ function M.disable_insert_plugins(buf)
   if ok_cmp and type(cmp) == "table" and type(cmp.setup) == "table" then
     if not cmp_ft_done and type(cmp.setup.filetype) == "function" then
       cmp_ft_done = true
-      pcall(cmp.setup.filetype, { "munchkin-detail", "munchkin-compose", "munchkin-issues" }, { enabled = false })
+      pcall(cmp.setup.filetype, { "munchkin-detail", "munchkin-compose", "munchkin-issues", "munchkin-interrogate", "munchkin-assess", "munchkin-assess-detail" }, { enabled = false })
     end
     if type(cmp.setup.buffer) == "function" then
       pcall(vim.api.nvim_buf_call, buf, function() pcall(cmp.setup.buffer, { enabled = false }) end)

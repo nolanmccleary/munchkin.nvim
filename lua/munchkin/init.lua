@@ -6,6 +6,7 @@ local M = {
   _did_setup = false,
   _watcher = nil,
   _watch_timer = nil,
+  _watch_gen = 0,
   _status_cache = {},
 }
 
@@ -86,16 +87,18 @@ function M.statusline(repo_root)
   end
 
   local text
-  if st.paused then
+  if st.paused == true then
     text = "Munchkin [PAUSED]"
   else
     local running = 0
-    for _, sess in pairs(st.sessions or {}) do
-      if type(sess) == "table" and sess.run_state == "running" then
-        running = running + 1
+    if type(st.sessions) == "table" then
+      for _, sess in pairs(st.sessions) do
+        if type(sess) == "table" and sess.run_state == "running" then
+          running = running + 1
+        end
       end
     end
-    local paused_n = #(st.paused_sessions or {})
+    local paused_n = type(st.paused_sessions) == "table" and #st.paused_sessions or 0
     local counts = { issues = 0, staged = 0 }
     M._walk_issue_yamls(repo .. "/.munchkin", { "issues", "staged" }, function(bucket)
       counts[bucket] = counts[bucket] + 1
@@ -126,6 +129,7 @@ function M.defaults()
 end
 
 function M.stop_watcher()
+  M._watch_gen = (M._watch_gen or 0) + 1
   if M._watch_timer then
     pcall(function() M._watch_timer:stop() end)
     pcall(function() M._watch_timer:close() end)
@@ -139,31 +143,40 @@ function M.stop_watcher()
 end
 
 function M.ensure_watcher(repo_root)
-  if not config.options.watch then
+  M.stop_watcher()
+  if not config.options.watch or type(repo_root) ~= "string" or repo_root == "" then
     return
   end
   local m_dir = repo_root .. "/.munchkin"
   if not vim.uv.fs_stat(m_dir) then
     return
   end
-  M.stop_watcher()
+  local gen = M._watch_gen
   local handle = vim.uv.new_fs_event()
   if not handle then
     return
   end
-  local ok = pcall(function()
-    handle:start(m_dir, { recursive = true }, vim.schedule_wrap(function()
+  local ok_start, started = pcall(function()
+    return handle:start(m_dir, { recursive = true }, vim.schedule_wrap(function()
+      if gen ~= M._watch_gen then
+        return
+      end
       if M._watch_timer then
         pcall(function() M._watch_timer:stop() end)
         pcall(function() M._watch_timer:close() end)
+        M._watch_timer = nil
       end
       local timer = vim.uv.new_timer()
       M._watch_timer = timer
       if timer then
         timer:start(50, 0, vim.schedule_wrap(function()
           if M._watch_timer == timer then
+            pcall(function() timer:stop() end)
             pcall(function() timer:close() end)
             M._watch_timer = nil
+          end
+          if gen ~= M._watch_gen then
+            return
           end
           M._status_cache = {}
           if vim.fn.getcmdwintype() == "" then
@@ -173,11 +186,19 @@ function M.ensure_watcher(repo_root)
           if ok_b and type(board_mod._on_fs_change) == "function" then
             board_mod._on_fs_change()
           end
+          local ok_i, int_mod = pcall(require, "munchkin.interrogate")
+          if ok_i and type(int_mod._on_fs_change) == "function" then
+            int_mod._on_fs_change()
+          end
+          local ok_a, assess_mod = pcall(require, "munchkin.assess")
+          if ok_a and type(assess_mod._on_fs_change) == "function" then
+            assess_mod._on_fs_change()
+          end
         end))
       end
     end))
   end)
-  if ok then
+  if ok_start and started ~= false then
     M._watcher = handle
   else
     pcall(function() handle:close() end)

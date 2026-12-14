@@ -107,7 +107,7 @@ Every state transition has a single authoritative entry point.
 | Command | Behavior & Invariants |
 | :--- | :--- |
 | **`:MunchkinInit`** | Initializes `.munchkin/` (`.state.json` with `paused: false`, `next_issue_id: 0`), installs `.agents/plugins/munchkin/`, and adds `.munchkin/` and `.agents/plugins/munchkin/` to `.git/info/exclude`. |
-| **`:MunchkinRestart[!]`** | Refreshes `.agents/plugins/munchkin/`, hot-reloads live stdio MCP server modules (`SIGUSR1` + `mcp_reload_seq` + `notifications/tools/list_changed`, or `SIGTERM` with `!`) without dropping active agent pipes, and restarts the Neovim watcher. |
+| **`:MunchkinRestart[!]`** | Refreshes `.agents/plugins/munchkin/` (when changed), hot-reloads live stdio MCP server modules (`SIGUSR1` + `mcp_reload_seq` + `notifications/tools/list_changed`; servers also auto-reload on source edits or unknown-tool calls) without dropping active agent pipes, and restarts the Neovim watcher. `!` (`SIGTERM`) is only for orphaned processes — never run it during a live `agy` session. |
 | **`:MunchkinPause [convo]`** | Valid only when initialized. Sets `paused: true` repo-wide (or adds the resolved conversation to `paused_sessions`). Paused hooks pass through so targeted agent(s) behave as normal. |
 | **`:MunchkinResume [convo]`** | Valid only when initialized. Clears repo-wide `paused` and `paused_sessions` (or removes the resolved conversation from `paused_sessions`), restoring hook enforcement. |
 | **`:MunchkinClear[!]`** | Destroys `.munchkin/` and `.agents/plugins/munchkin/`, removes Munchkin entries from `.git/info/exclude`, and surgically strips any Munchkin-injected lines/blocks from `AGENTS.md` or `hooks.json` without deleting user-owned files. |
@@ -116,7 +116,7 @@ Every state transition has a single authoritative entry point.
 | **`:MunchkinApprove [-all \| <id...>]`** | Single entry point to close issues: sets `fixed: true` and moves `staged/` → `fixed/`. Accepts `-all` or one/more issue IDs (e.g., `:MunchkinApprove 1 2`). |
 | **`:MunchkinReopen <id...>`** | Reopens completed issues: sets `fixed: false` and moves `fixed/` → `staged/`. |
 | **`:MunchkinTransfer <id> <agent> <convo_prefix>`** | Explicitly reassigns an issue (resolving unique conversation ID prefixes): moves the YAML to `<agent>/<convo_id>/<current_bucket>/`, appends the previous `{agent, convo_id}` to `ownership_history`, and clears stale `pending_updates` on the previous owner. |
-| **`:MunchkinStatus` / `:MunchkinIssues`** | Displays current initialization state, counts, and live sessions, or opens the two-pane interactive issue UI (`Pending`/`Staged`/`Fixed` on LHS, `<Space>` dropdown with `[ ] Stage`/`Approve`/`Re-stage` + `Convo history`, rendered RHS card & scrollable interactive Convo History chat view, `c` batched submit). |
+| **`:MunchkinStatus` / `:MunchkinIssues`** | Displays current initialization state, counts, and live sessions, or opens the two-pane interactive issue UI (`Pending`/`Staged`/`Fixed` on LHS, `<Space>` queues `[STAGE]`/`[APPROVE]`/`[RE-STAGE]`, `x`/`X` queues `[DROP]`, `<CR>` focuses RHS card with inline expandable **Conversation** box and `Your Message` prompt where `<CR>` kicks issue-scoped `chat`, `c` batch-submits queued actions). |
 | **`:MunchkinIssue`** | Opens an interactive floating composer listing known agent sessions from `.munchkin/.state.json` (`<Space>` radio select), validates a non-empty issue description, and kicks it on `<CR>` so the agent investigates and specs out the issue via `munchkin_create_issue`. |
 | **`:MunchkinBoard` / `:MunchkinDiff [id]`** | `:MunchkinBoard` aliases `:MunchkinIssues`; `:MunchkinDiff` opens a working-tree `git diff` scratch buffer scoped to an issue's `files_touched`. |
 
@@ -141,7 +141,7 @@ Configuration lives in `.agents/plugins/munchkin/hooks.json` (plus `.agents/plug
 | **`PreToolUse`** | • **If paused (repo-wide or this conversation):** immediate `"allow"` pass-through.<br>• **Always (while active):** hard `"deny"` any direct `edit_file`/`write_file` or mutating `run_command` targeting `.munchkin/` or `.agents/plugins/munchkin/` (read-only exclusion patterns like `find . -not -path './.munchkin*'` and `2>/dev/null` are allowed).<br>• **Gated MCP calls:** `"force_ask"` interactively (`"deny"` in headless runs) on `munchkin_mark_fixed`, `munchkin_drop_issue`, and `munchkin_ask_agent`.<br>• **When `staged/` is empty:** hard `"deny"` project `edit_file`/`write_file`; `"allow"` read-only `run_command`; `"ask"` on non-read-only `run_command`.<br>• **When `staged/` is non-empty:** project edits unlocked, with a cross-agent file-collision soft lock (`"ask"` interactively, `"deny"` headlessly) if another conversation's staged issue already lists that file in `files_touched`. |
 | **`PostToolUse`** | Captures file paths modified by `edit_file`/`write_file` to help populate/verify `files_touched`, and marks active backgrounded commands/subagents so `Stop` lets the agent wait for completion notifications. |
 | **`PreInvocation`** | Clears completed turn background-task wait flags and injects queued async consult replies as `systemMessage` steps before the model runs. |
-| **`Stop`** | Blocks turn exit (`{"decision": "continue", ...}`, bounded by a retry cap via `continuationActive`) **only** when kicked `:MunchkinStage`/`:MunchkinProcess` issues for this `(agent, convo_id)` still have `pending_updates[id] == true` and are not awaiting an open async consult or background task. Normal exploratory chat exits freely. |
+| **`Stop`** | Blocks turn exit (`{"decision": "continue", ...}`, bounded by `MAX_STOP_RETRIES`, which clears owned pending entries on exhaustion) **only** when this `(agent, convo_id)` still owns unaddressed work: staged `pending_updates[id]`, pending `pending_replies[id]` (`munchkin_log_reply`, unless exempted by an open async consult await), active `interrogations` (`awaiting_agent`/`closing`), or `pending_assessments`, and no background task exemption (`bg_task_awaits`) applies. Normal exploratory chat exits freely. |
 
 ---
 
@@ -149,16 +149,20 @@ Configuration lives in `.agents/plugins/munchkin/hooks.json` (plus `.agents/plug
 
 All agent reads/mutations of `.munchkin/` go through a local stdio MCP server configured in `.agents/plugins/munchkin/mcp_config.json`, backed by the same core library/binary used by Neovim:
 
-- `munchkin_create_issue`: Allocates the next global `id` from `.state.json` and writes `<id>-<slug>.yaml` into `.munchkin/<agent>/<convo_id>/issues/` (with optional `assignee`).
+- `munchkin_create_issue`: Allocates the next global `id` from `.state.json` and writes `<id>-<slug>.yaml` into `.munchkin/<agent>/<convo_id>/issues/` (with optional `user_message` logged to `consults/<id>.convo.txt` and optional `assignee_agent`/`assignee_convo_id`).
 - `munchkin_list_issues` / `munchkin_search_issues`: Scans `.munchkin/` directly and returns compact matching metadata (replaces `issues.json`).
 - `munchkin_get_issue`: Reads the full YAML (and consult transcript if present) for a given `id`.
 - `munchkin_update_staging`: Updates `staging`, `files_touched`, and clears `pending_updates[id]` (supports single `{issue_id, staging, files_touched?}` or batch `{"updates": [...]}`).
 - `munchkin_sync_comments`: Syncs terminal-side feedback into `staging_comments` **and** updates `last_processed_comments_hash` so `:MunchkinProcess -all` will not wastefully re-kick unchanged comments.
 - `munchkin_mark_fixed`: Requests user approval (`force_ask` in `PreToolUse`) to move a staged issue to `fixed/`.
 - `munchkin_drop_issue`: Requests user approval (`force_ask` in `PreToolUse`) to delete an obsolete or superseded issue YAML and reconcile `.state.json`.
-- `munchkin_ask_agent`: Gated by `force_ask`; dispatches an asynchronous consultation to `(target_agent, target_convo_id)` via `consults/<id>.convo.txt`.
-- `munchkin_reply_consult`: Appends a reply to `consults/<id>.convo.txt` and dispatches/queues delivery back to the requesting agent.
+- `munchkin_ask_agent`: Gated by `force_ask`; dispatches an asynchronous consultation (`issue_id`, `target_agent`, `target_convo_id`, `question`, optional `caller_agent`/`caller_convo_id`) via `consults/<id>.convo.txt`.
+- `munchkin_reply_consult`: Appends a reply (`issue_id`, `reply_to_agent`, `reply_to_convo_id`, `answer`, optional `responder_agent`/`responder_convo_id`—never falling back to issue owner) to `consults/<id>.convo.txt` and dispatches/queues delivery back to the requesting agent.
 - `munchkin_log_reply`: Appends a concise agent reply (and optional terminal-side `user_message`) to `consults/<id>.convo.txt` and clears `pending_replies[id]`.
+- `munchkin_get_intent`: Reads the active formalized repo intent corpus from `.munchkin/intent.yaml`.
+- `munchkin_interrogate_ask`: Poses one adaptive yes/no question (`session_id`, `question`, optional `obsolete_intent_id`) in an active `:MunchkinInterrogate` loop (hard cap of 20 questions).
+- `munchkin_interrogate_finish`: Finalizes an active interrogation session (`session_id`, `summary`, optional `add_intents`/`update_intents`/`discard_intents`, optional issue spec refinements). Enforces that any entry in `discard_intents` was explicitly confirmed `"yes"` via `munchkin_interrogate_ask(obsolete_intent_id=...)`.
+- `munchkin_record_assessment`: Persists calibrated `intent_score` (0–100), `bug_confidence` (0–100), `summary`, `intent_gaps`, and `bug_risks` (single or batch `entries=[...]`) into `.munchkin/assess.json` with SHA-256 file & `.munchkin/intent.yaml` hashes.
 
 ---
 
@@ -181,15 +185,43 @@ Terminal interaction sits behind a pluggable adapter interface (`find_session`, 
 
 Consultations are **non-blocking** so multiple agents can be kicked in parallel and reply out of order:
 
-1. Calling agent invokes `munchkin_ask_agent(id, target_agent, target_convo_id, question)` (approved via `force_ask`).
+1. Calling agent invokes `munchkin_ask_agent(issue_id, target_agent, target_convo_id, question)` (approved via `force_ask`).
 2. Tool appends `<caller_agent> (<caller_convo_id>): <question>` to `.munchkin/consults/<id>.convo.txt`, marks the caller's consult await state (exempting it from `Stop` trapping), dispatches to the target using the Section 7 matrix, and returns immediately.
-3. Target agent investigates and calls `munchkin_reply_consult(id, answer)`, which appends `<target_agent> (<target_convo_id>): <answer>` to `.munchkin/consults/<id>.convo.txt`.
+3. Target agent investigates and calls `munchkin_reply_consult(issue_id, reply_to_agent, reply_to_convo_id, answer)`, which appends `<target_agent> (<target_convo_id>): <answer>` to `.munchkin/consults/<id>.convo.txt`.
 4. If the caller is idle in a controllable terminal or offline, the reply is kicked back immediately; if the caller is currently busy in a turn, the reply is queued in `.state.json` and injected on its next `PreInvocation`.
 5. Consultations enforce a bounded round/hop cap to prevent infinite agent-to-agent loops.
 
 ---
 
-## 9. Step 0 Pre-Implementation Verification Items
+## 9. Adaptive Interrogation (`:MunchkinInterrogate`) & Repo Intent Corpus
+
+1. **Scope:**
+   - `:MunchkinInterrogate` (no arg) opens an agent picker and runs against the whole repository codebase, persisting active architectural/behavioral decisions to `.munchkin/intent.yaml` (with an append-only Q&A audit log at `.munchkin/intent.log.txt`).
+   - `:MunchkinInterrogate <id>` (or `i` on a row in `:MunchkinBoard`) targets that issue's owning conversation, appending the Q&A transcript to `.munchkin/consults/<id>.convo.txt` and tightening the issue YAML (`issue_summary`, `proposed_fix`, or `staging`).
+2. **Adaptive 1-by-1 Loop (Hard Cap 20):**
+   - Each turn, the agent calls `munchkin_interrogate_ask` with one yes/no question and ends its turn.
+   - The Neovim overlay accepts `y` (Yes), `n` (No), `e` (free-text clarification/override note), or `q` (stop early & save answers collected so far).
+   - Python strictly rejects Q21 and transitions to `closing` at Q20 (or on early exit after >=1 answered question) so the agent finalizes via `munchkin_interrogate_finish`.
+   - `Stop` hook traps agents in `awaiting_agent` or `closing` until they either pose the next question or finalize; `awaiting_user` turns pass through cleanly.
+3. **Confirmed Invalidation of Obsolete Intent:**
+   - `.munchkin/intent.yaml` keeps only currently valid repo intent entries (`id`, `topic`, `statement`, `source_convo`, `updated_at`) so agents do not burn context tokens on dead decisions.
+   - When newer code/features render an existing entry `#k` obsolete or redundant, the agent confirms removal via `munchkin_interrogate_ask(..., obsolete_intent_id=k)`. `munchkin_interrogate_finish` forbids discarding any entry not explicitly confirmed `"yes"` by the user, and logs discard reasons to `.munchkin/intent.log.txt`.
+
+---
+
+## 10. Health Assessment (`:MunchkinAssess`)
+
+1. **Scope:**
+   - `:MunchkinAssess [path]` runs a fresh assessment across the entire repo (default `.`), a folder (recursively), or a single file, and opens the two-pane explorer immediately.
+   - `:MunchkinAssess -i [path]` opens the two-pane recursive tree explorer using cached assessments without auto-dispatching (`<CR>` toggles directory fold or focuses RHS detail, `\`/`<Left>` jumps to parent directory, `<Right>` expands/enters, `<Space>` toggles target queue `[x]` from LHS or RHS, `a` toggle-queues all targets in current scope, `c` submits queued targets in batch, `i` launches focused `:MunchkinInterrogate`, `m` switches sticky model/agent, `o` opens file in edit pane).
+2. **Calibrated Scoring & Staleness:**
+   - Each assessed file stores `intent_score` (0–100, penalizing unexplained/contradictory code vs. `.munchkin/intent.yaml`), `bug_confidence` (0–100), `health_score` (average), `intent_gaps`, `bug_risks`, `file_hash`, and `intent_hash` in `.munchkin/assess.json`.
+   - Directory health bars roll up deterministically from descendant file scores (`assessed_files / total_files`). Any file modification or `.munchkin/intent.yaml` change automatically marks affected entries and ancestor folders `stale`.
+   - `Stop` hook enforces recording via `munchkin_record_assessment` while `pending_assessments` holds an active run for that conversation.
+
+---
+
+## 11. Step 0 Pre-Implementation Verification Items
 
 Before writing production plugin/server code:
 1. **Hook environment inheritance check:** Verify empirically whether `agy`'s `SessionStart` hook subprocess inherits `KITTY_WINDOW_ID` / `KITTY_LISTEN_ON` / `ppid`, or whether Kitty window matching must fall back to `kitten @ ls` (`cwd` + `foreground_processes`).

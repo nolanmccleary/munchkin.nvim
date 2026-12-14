@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from munchkin import plugin_gen, store
+from munchkin import cli, plugin_gen, store
 from munchkin.yaml_io import dumps_issue_yaml, loads_issue_yaml
 
 
@@ -499,6 +499,59 @@ class TestStoreLifecycle(unittest.TestCase):
         self.assertEqual(len(after_ok_hist), 2)
         self.assertEqual(after_ok_hist[1]["body"], "Should roll back if kick fails")
         self.assertTrue(store.read_state(self.repo)["pending_replies"].get("0"))
+
+    def test_corrupt_state_quarantine_resume_reset_clear_and_rollbacks(self):
+        # 1. Corrupt .state.json is quarantined on recovery, then re-init cleanly
+        st_path = store.state_path(self.repo)
+        st_path.write_text("{corrupt json", encoding="utf-8")
+        recovered = store.read_state(self.repo)
+        self.assertEqual(recovered["version"], 1)
+        quarantined = list(store.munchkin_dir(self.repo).glob(".state.json.corrupt.*"))
+        self.assertTrue(len(quarantined) >= 1)
+        store.init_env(self.repo, self.munchkin_root)
+
+        # 2. Dispatch failure rollbacks for stage_issues, apply_batch, ask_agent, kick_message
+        store.register_session(self.repo, "agy", "c-1", terminal="tmux", window_id="%1", run_state="idle")
+        store.register_session(self.repo, "agy", "c-2", terminal="tmux", window_id="%2", run_state="idle")
+        r0 = store.create_issue(self.repo, "agy", "c-1", "Issue 0", "S0", "F0")
+        ok_pf = lambda *a: {"ok": True, "mode": "tmux"}
+        fail_dp = lambda *a: {"ok": False, "error": "pane gone"}
+
+        st_stage = store.stage_issues(self.repo, [r0.id], False, ok_pf, fail_dp)
+        self.assertEqual(st_stage["staged"], [])
+        self.assertFalse(st_stage["ok"])
+        self.assertTrue(st_stage["dispatched"][0].get("rolled_back"))
+        self.assertEqual(store.get_issue(self.repo, r0.id).bucket, "issues")
+
+        st_apply = store.apply_batch(self.repo, {"stage": [r0.id]}, ok_pf, fail_dp)
+        self.assertEqual(st_apply["staged"], [])
+        self.assertEqual(store.get_issue(self.repo, r0.id).bucket, "issues")
+        self.assertNotIn("0", store.read_state(self.repo)["pending_updates"])
+
+        ask_res = store.ask_agent(self.repo, r0.id, "agy", "c-1", "agy", "c-2", "Need help?", ok_pf, fail_dp)
+        self.assertFalse(ask_res["ok"])
+        self.assertEqual(len(store.read_history(self.repo, r0.id)), 1)
+        self.assertEqual(store.read_state(self.repo)["consults"]["open_awaits"], {})
+
+        kick_res = store.kick_message(self.repo, "agy", "c-1", "Do work", ok_pf, fail_dp)
+        self.assertFalse(kick_res["ok"])
+        self.assertNotIn("agy:c-1", store.read_state(self.repo).get("pending_issue_prompts", {}))
+
+        # 3. `reopen -all` exits non-zero / raises argparse error
+        with self.assertRaises(SystemExit):
+            cli.main(["reopen", "--repo", str(self.repo), "-all"])
+
+        # 4. resume_env resets wedged awaiting_permission / running without active pending work
+        with store._locked_state(self.repo) as st:
+            st["paused"] = True
+            st["sessions"]["agy:c-1"]["run_state"] = "awaiting_permission"
+        store.resume_env(self.repo)
+        self.assertEqual(store.read_state(self.repo)["sessions"]["agy:c-1"]["run_state"], "idle")
+
+        # 5. Locked clear_env wipes .munchkin cleanly
+        res_clear = store.clear_env(self.repo)
+        self.assertTrue(res_clear["ok"])
+        self.assertFalse(store.munchkin_dir(self.repo).exists())
 
 
 if __name__ == "__main__":

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import tempfile
 from collections.abc import Iterator
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -31,34 +33,70 @@ BLOCK_SCALAR_KEYS = {
 }
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
-_UNESCAPE_MAP = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "0": "\0", "/": "/"}
-_UNESCAPE_RE = re.compile(r'\\(["\\nrt0/])')
+_UNESCAPE_MAP = {"n": "\n", "r": "\r", "t": "\t", "v": "\v", "f": "\f", "\\": "\\", '"': '"', "0": "\0", "/": "/"}
+_UNESCAPE_RE = re.compile(r'\\(u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|["\\nrtvf0/])')
 _INT_RE = re.compile(r"-?[0-9]+")
 _NUM_RE = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
 _BLOCK_HDR_RE = re.compile(r"\|(?:[1-9][0-9]*)?[-+]?|\|[-+]?(?:[1-9][0-9]*)?")
 _INDENT_DIGITS_RE = re.compile(r"([1-9][0-9]*)")
 _UNQUOTED_COLON_RE = re.compile(r":(?:\s|$)")
-_NEEDS_QUOTE_RE = re.compile(r'[:#{}\[\]\n\r\t"\\]|^[-*&!|>%@`\']')
+_NEEDS_QUOTE_RE = re.compile(r'[:#{}\[\]\n\r\t\v\f\x00-\x1f\x7f\x85\u2028\u2029"\\]|^[-*&!|>%@`\']')
 _BOOL_NULL_WORDS = frozenset({"true", "false", "null", "yes", "no", "~"})
-_ESCAPE_TABLE = str.maketrans({"\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r", "\t": "\\t"})
+_CTRL_ESC_RE = re.compile(r'[\x00-\x1f\x7f\x85\u2028\u2029\\"]')
+_BASE_ESCAPE = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r", "\t": "\\t", "\v": "\\v", "\f": "\\f", "\0": "\\0"}
+
+
+def _escape_double(text: str) -> str:
+    return _CTRL_ESC_RE.sub(lambda m: _BASE_ESCAPE.get(m.group(0)) or f"\\u{ord(m.group(0)):04x}", text)
+
+
+def _unescape_double(match: re.Match[str]) -> str:
+    tok = match.group(1)
+    if tok.startswith(("u", "x")):
+        return chr(int(tok[1:], 16))
+    return _UNESCAPE_MAP[tok]
+
+
+def _split_lines_strict(text: str) -> list[str]:
+    return (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
 
 def atomic_write_text(path: Path | str, content: str) -> None:
     """Write text atomically via sibling temp file, fsync, and os.replace."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
+    prev_mode: int | None = None
+    with suppress(OSError):
+        if target.exists():
+            prev_mode = stat.S_IMODE(target.stat().st_mode)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.tmp.", dir=str(target.parent))
+    fh = None
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
+        fh = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+        fh.write(content)
+        fh.flush()
+        os.fsync(fh.fileno())
+        fh.close()
+        fh = None
+        if prev_mode is not None:
+            with suppress(OSError):
+                os.chmod(tmp_name, prev_mode)
         os.replace(tmp_name, target)
+        with suppress(OSError):
+            dfd = os.open(str(target.parent), os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
     except BaseException:
-        try:
+        if fh is not None:
+            with suppress(OSError):
+                fh.close()
+        else:
+            with suppress(OSError):
+                os.close(fd)
+        with suppress(OSError):
             os.unlink(tmp_name)
-        except OSError:
-            pass
         raise
 
 
@@ -137,7 +175,7 @@ def _parse_scalar(raw: str) -> Any:
         return False
     if len(val) >= 2:
         if val[0] == '"' and val[-1] == '"':
-            return _UNESCAPE_RE.sub(lambda m: _UNESCAPE_MAP[m.group(1)], val[1:-1])
+            return _UNESCAPE_RE.sub(_unescape_double, val[1:-1])
         if val[0] == "'" and val[-1] == "'":
             return val[1:-1].replace("''", "'")
         if val[0] == "[" and val[-1] == "]":
@@ -239,7 +277,7 @@ def _parse_nested_block(nested_lines: list[str], key: str) -> Any:
 
 def loads_issue_yaml(text: str) -> dict[str, Any]:
     """Parse a Munchkin YAML document into a Python dict."""
-    lines = text.splitlines()
+    lines = _split_lines_strict(text)
     data: dict[str, Any] = {}
     idx = 0
     n = len(lines)
@@ -306,7 +344,7 @@ def _format_scalar(val: Any) -> str:
         or _NUM_RE.fullmatch(text) is not None
         or _NEEDS_QUOTE_RE.search(text) is not None
     ):
-        return f'"{text.translate(_ESCAPE_TABLE)}"'
+        return f'"{_escape_double(text)}"'
     return text
 
 
@@ -319,7 +357,7 @@ def dumps_issue_yaml(data: dict[str, Any]) -> str:
         if key == "assignee" and val is None:
             continue
         if key in BLOCK_SCALAR_KEYS:
-            text = ("" if val is None else str(val)).rstrip("\n")
+            text = ("" if val is None else str(val)).replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
             if not text:
                 lines.extend((f"{key}: |", "  "))
             else:
@@ -350,4 +388,121 @@ def dumps_issue_yaml(data: dict[str, Any]) -> str:
                         lines.append(f"  - {_format_scalar(item)}")
         else:
             lines.append(f"{key}: {_format_scalar(val)}")
+    return "\n".join(lines) + "\n"
+
+
+def loads_intent_yaml(text: str) -> dict[str, Any]:
+    """Parse `.munchkin/intent.yaml` into `{next_intent_id, entries}`."""
+    lines = _split_lines_strict(text)
+    next_id: int | None = None
+    entries: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+    item_indent: int | None = None
+    idx = 0
+    n = len(lines)
+
+    while idx < n:
+        raw_line = lines[idx]
+        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+            idx += 1
+            continue
+        line = _strip_inline_comment(raw_line)
+        stripped = line.strip()
+        if not stripped:
+            idx += 1
+            continue
+        indent = _indent_of(line)
+
+        if indent == 0:
+            if cur is not None:
+                entries.append(cur)
+                cur = None
+            kv = _split_kv(stripped)
+            if kv is not None:
+                k, rest = kv
+                if k == "next_intent_id" and rest:
+                    parsed = _parse_scalar(rest)
+                    if isinstance(parsed, int) and not isinstance(parsed, bool):
+                        next_id = parsed
+                elif k == "entries":
+                    if rest == "[]":
+                        entries = []
+            idx += 1
+            continue
+
+        if stripped.startswith("-") and (item_indent is None or indent <= item_indent):
+            if cur is not None:
+                entries.append(cur)
+            item_indent = indent
+            cur = {}
+            after = stripped[1:].strip()
+            if after:
+                sub_kv = _split_kv(after)
+                if sub_kv is not None:
+                    sk, srest = sub_kv
+                    cur[sk] = _parse_scalar(srest) if srest != "" else ""
+            idx += 1
+            continue
+
+        if cur is not None:
+            kv = _split_kv(stripped)
+            if kv is not None:
+                sk, srest = kv
+                if _BLOCK_HDR_RE.fullmatch(srest):
+                    cur[sk], idx = _read_block_scalar(lines, idx + 1, indent, srest)
+                    continue
+                cur[sk] = _parse_scalar(srest) if srest != "" else ""
+        idx += 1
+
+    if cur is not None:
+        entries.append(cur)
+
+    norm_entries: list[dict[str, Any]] = []
+    max_id = 0
+    for item in entries:
+        raw_eid = item.get("id")
+        if not isinstance(raw_eid, int) or isinstance(raw_eid, bool):
+            continue
+        max_id = max(max_id, raw_eid)
+        norm_entries.append({
+            "id": raw_eid,
+            "topic": str(item.get("topic") or "general"),
+            "statement": "" if item.get("statement") is None else str(item.get("statement")),
+            "source_convo": str(item.get("source_convo") or ""),
+            "updated_at": str(item.get("updated_at") or ""),
+        })
+    norm_entries.sort(key=lambda e: e["id"])
+    resolved_next = max(next_id or 1, max_id + 1)
+    return {"next_intent_id": resolved_next, "entries": norm_entries}
+
+
+def dumps_intent_yaml(data: dict[str, Any]) -> str:
+    """Serialize `.munchkin/intent.yaml` deterministically."""
+    entries = sorted(
+        (dict(e) for e in (data.get("entries") or []) if isinstance(e, dict) and isinstance(e.get("id"), int) and not isinstance(e.get("id"), bool)),
+        key=lambda e: int(e["id"]),
+    )
+    max_id = max((int(e["id"]) for e in entries), default=0)
+    next_id = max(int(data.get("next_intent_id") or 1), max_id + 1)
+
+    lines = [f"next_intent_id: {next_id}"]
+    if not entries:
+        lines.append("entries: []")
+        return "\n".join(lines) + "\n"
+
+    lines.append("entries:")
+    for e in entries:
+        lines.append(f"  - id: {int(e['id'])}")
+        lines.append(f"    topic: {_format_scalar(str(e.get('topic') or 'general'))}")
+        stmt = ("" if e.get("statement") is None else str(e.get("statement"))).replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+        if not stmt:
+            lines.append("    statement: |")
+            lines.append("      ")
+        else:
+            split_lines = stmt.split("\n")
+            first = next((ln for ln in split_lines if ln != ""), "")
+            lines.append(f"    statement: {'|2' if first[:1].isspace() else '|'}")
+            lines.extend(f"      {ln}" if ln != "" else "" for ln in split_lines)
+        lines.append(f"    source_convo: {_format_scalar(str(e.get('source_convo') or ''))}")
+        lines.append(f"    updated_at: {_format_scalar(str(e.get('updated_at') or ''))}")
     return "\n".join(lines) + "\n"

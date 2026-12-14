@@ -21,9 +21,9 @@ FILE_WRITE_TOOLS = frozenset(
 )
 READONLY_SHELL_BINS = frozenset(
     (
-        "cat echo printf ls la ll pwd head tail wc grep egrep fgrep rg fd find which command type "
-        "stat file readlink realpath basename dirname sort uniq cut tr jq yq diff less env printenv "
-        "uname date ps pgrep kitten true false"
+        "cat echo printf ls la ll pwd head tail wc grep egrep fgrep rg fd find which type "
+        "stat file readlink realpath basename dirname sort uniq cut tr jq yq diff less printenv "
+        "uname date ps pgrep true false"
     ).split()
 )
 READONLY_GIT_SUBCMDS = frozenset("status diff log show branch rev-parse ls-files grep blame tag".split())
@@ -33,14 +33,16 @@ MUTATION_TOKENS = frozenset(
 
 _DEVNULL_RE = re.compile(r"(?:\s|^)2>\s*/dev/null(?=\s|$)")
 _MUNCHKIN_REDIR_RE = re.compile(r"(?:>>|>)\s*\S*(?:\.munchkin|plugins/munchkin)")
-_SINGLE_AMP_RE = re.compile(r"(?<!&)&(?!&)")
-_PIPE_SPLIT_RE = re.compile(r"\|\||&&|\|")
+_SED_WRITE_RE = re.compile(r"(?:^|[;\n])\s*(?:[0-9,$ ]+|/[^/]*/)?\s*[we]\b|s(.)[^\n]*\1[^\n]*\1[a-zA-Z]*e\b")
 
 _MCP_CONVO_FIELDS = {
     "munchkin_create_issue": ("agent", "convo_id"),
     "munchkin_ask_agent": ("caller_agent", "caller_convo_id"),
     "munchkin_reply_consult": ("responder_agent", "responder_convo_id"),
     "munchkin_log_reply": ("agent", "convo_id"),
+    "munchkin_interrogate_ask": ("agent", "convo_id"),
+    "munchkin_interrogate_finish": ("agent", "convo_id"),
+    "munchkin_record_assessment": ("agent", "convo_id"),
 }
 _GATED_MCP_TOOLS = {
     "munchkin_mark_fixed": (
@@ -116,8 +118,164 @@ def _strip_devnull_stderr(command: str) -> str:
     return _DEVNULL_RE.sub(" ", command or "").strip()
 
 
+def _scan_shell_segments(cmd: str) -> list[str] | None:
+    """Split a shell command on unquoted pipes/&&/||, returning None if unsafe redirects/subshells appear."""
+    in_single = False
+    in_double = False
+    esc = False
+    cur: list[str] = []
+    segments: list[str] = []
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if esc:
+            cur.append(ch)
+            esc = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            cur.append(ch)
+            esc = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            cur.append(ch)
+            i += 1
+            continue
+        if in_single:
+            cur.append(ch)
+            i += 1
+            continue
+        if in_double:
+            if ch == "`" or (ch == "$" and i + 1 < n and cmd[i + 1] == "("):
+                return None
+            cur.append(ch)
+            i += 1
+            continue
+        if ch in {">", "<", "`", "\n", ";"} or (ch == "$" and i + 1 < n and cmd[i + 1] == "("):
+            return None
+        if ch == "&":
+            if i + 1 < n and cmd[i + 1] == "&":
+                seg = "".join(cur).strip()
+                if not seg:
+                    return None
+                segments.append(seg)
+                cur = []
+                i += 2
+                continue
+            return None
+        if ch == "|":
+            seg = "".join(cur).strip()
+            if not seg:
+                return None
+            segments.append(seg)
+            cur = []
+            i += 2 if (i + 1 < n and cmd[i + 1] == "|") else 1
+            continue
+        cur.append(ch)
+        i += 1
+    if in_single or in_double or esc:
+        return None
+    last = "".join(cur).strip()
+    if not last:
+        return None
+    segments.append(last)
+    return segments
+
+
+def _has_dangerous_tool_flags(tokens: list[str]) -> bool:
+    if not tokens:
+        return True
+    exe = os.path.basename(tokens[0]).lower()
+    args = tokens[1:]
+    if exe == "git":
+        sub, idx = None, 1
+        while idx < len(tokens):
+            t = tokens[idx]
+            if t == "-c" or t.startswith("-c") or t in {"--config-env", "--output"} or t.startswith("--output="):
+                return True
+            if t in {"-C", "--git-dir", "--work-tree", "--namespace"}:
+                idx += 2
+            elif t.startswith("-"):
+                idx += 1
+            else:
+                sub = t
+                break
+        if sub not in READONLY_GIT_SUBCMDS:
+            return True
+        after = tokens[idx + 1 :]
+        if any(a == "--output" or a.startswith("--output=") for a in after):
+            return True
+        if sub in {"branch", "tag"}:
+            mut_flags = {
+                "-d", "-D", "-m", "-M", "-c", "-C", "-f", "--force", "--delete", "--copy", "--move",
+                "--edit-description", "-u", "--set-upstream-to", "--unset-upstream", "-a", "-s",
+                "--annotate", "--sign", "-F", "--file",
+            }
+            val_flags = {"-l", "--list", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--sort", "--format"}
+            skip_val = False
+            for a in after:
+                if skip_val:
+                    skip_val = False
+                    continue
+                if a in mut_flags:
+                    return True
+                if a in val_flags:
+                    skip_val = True
+                    continue
+                if not a.startswith("-"):
+                    return True
+        return False
+    if exe == "sed":
+        saw_script = False
+        expect_script = False
+        for t in args:
+            if expect_script:
+                saw_script = True
+                expect_script = False
+                if _SED_WRITE_RE.search(t):
+                    return True
+                continue
+            if t in {"-e", "--expression"}:
+                expect_script = True
+                continue
+            if t in {"-f", "--file"} or t.startswith("--file=") or (t.startswith("-f") and t != "-"):
+                return True
+            if t == "--in-place" or t.startswith("--in-place="):
+                return True
+            if t.startswith("-") and not t.startswith("--") and "i" in t[1:]:
+                return True
+            if not t.startswith("-") and not saw_script:
+                saw_script = True
+                if _SED_WRITE_RE.search(t):
+                    return True
+        return expect_script
+    if exe == "find":
+        return any(
+            t in {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"}
+            for t in args
+        )
+    if exe == "fd":
+        return any(t in {"-x", "--exec", "-X", "--exec-batch"} or t.startswith(("--exec=", "--exec-batch=")) for t in args)
+    if exe == "yq":
+        return any(
+            t == "-i" or t == "--inplace" or t.startswith("--inplace=") or (t.startswith("-") and not t.startswith("--") and "i" in t[1:])
+            for t in args
+        )
+    if exe == "rg":
+        return any(t == "--pre" or t.startswith("--pre=") for t in args)
+    return exe not in READONLY_SHELL_BINS
+
+
 def _is_munchkin_exclusion_only(tokens: list[str]) -> bool:
-    if any(t in {"-delete", "-exec", "-execdir", "-ok", "-okdir"} for t in tokens):
+    if tokens and _has_dangerous_tool_flags(tokens) and os.path.basename(tokens[0]).lower() in {"find", "fd", "sed", "yq", "rg", "git"}:
         return False
     saw = False
     for i, tok in enumerate(tokens):
@@ -126,7 +284,7 @@ def _is_munchkin_exclusion_only(tokens: list[str]) -> bool:
         saw = True
         if tok.startswith(("!", "--exclude", "--ignore")):
             continue
-        if i >= 1 and tokens[i - 1] in {"--exclude", "--exclude-dir", "--ignore", "-I"}:
+        if i >= 1 and tokens[i - 1] in {"--exclude", "--exclude-dir", "--ignore", "-I", "-E", "--ignore-file", "--glob"}:
             continue
         if i >= 2 and tokens[i - 1] in {"-path", "-ipath", "-wholename", "-iwholename", "-name", "-iname"} and tokens[i - 2] in {"-not", "!"}:
             continue
@@ -140,7 +298,13 @@ def _commands_mutate_munchkin(command: str) -> bool:
     cleaned = _strip_devnull_stderr(command)
     if ".munchkin" not in cleaned and "plugins/munchkin" not in cleaned:
         return False
-    if _MUNCHKIN_REDIR_RE.search(cleaned):
+    segs = _scan_shell_segments(cleaned)
+    if segs is None:
+        return True
+    if _MUNCHKIN_REDIR_RE.search(cleaned) and not all(
+        shlex.split(s) and os.path.basename(shlex.split(s)[0]).lower() in READONLY_SHELL_BINS
+        for s in segs
+    ):
         return True
     try:
         tokens = shlex.split(cleaned)
@@ -148,7 +312,18 @@ def _commands_mutate_munchkin(command: str) -> bool:
         return True
     if any(os.path.basename(tok).lower() in MUTATION_TOKENS for tok in tokens):
         return True
-    return False if _is_munchkin_exclusion_only(tokens) else not is_readonly_shell(cleaned)
+    if any(t in {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls", "-x", "--exec", "-X", "--exec-batch", "--inplace", "--pre", "--in-place"} for t in tokens):
+        return True
+    if _is_munchkin_exclusion_only(tokens):
+        for seg in segs:
+            try:
+                stoks = shlex.split(seg)
+            except ValueError:
+                return True
+            if stoks and os.path.basename(stoks[0]).lower() in {"find", "fd", "sed", "yq", "rg", "git"} and _has_dangerous_tool_flags(stoks):
+                return True
+        return False
+    return not is_readonly_shell(cleaned)
 
 
 def is_readonly_shell(command: str) -> bool:
@@ -156,39 +331,15 @@ def is_readonly_shell(command: str) -> bool:
     cmd = _strip_devnull_stderr(command)
     if not cmd:
         return True
-    if any(ch in cmd for ch in (">", "<", "$(", "`", "\n", ";")) or _SINGLE_AMP_RE.search(cmd):
+    segs = _scan_shell_segments(cmd)
+    if segs is None:
         return False
-    for seg in _PIPE_SPLIT_RE.split(cmd):
-        seg = seg.strip()
-        if not seg:
-            return False
+    for seg in segs:
         try:
             tokens = shlex.split(seg)
         except ValueError:
             return False
-        if not tokens:
-            return False
-        exe = os.path.basename(tokens[0]).lower()
-        if exe == "git":
-            sub, idx = None, 1
-            while idx < len(tokens):
-                t = tokens[idx]
-                if t in {"-C", "--git-dir", "--work-tree"}:
-                    idx += 2
-                elif t.startswith("-"):
-                    idx += 1
-                else:
-                    sub = t
-                    break
-            if sub not in READONLY_GIT_SUBCMDS:
-                return False
-        elif exe == "sed":
-            if any(t == "-i" or t.startswith("-i") for t in tokens[1:]):
-                return False
-        elif exe == "find":
-            if any(t in {"-delete", "-exec", "-execdir", "-ok", "-okdir"} for t in tokens[1:]):
-                return False
-        elif exe not in READONLY_SHELL_BINS:
+        if not tokens or _has_dangerous_tool_flags(tokens):
             return False
     return True
 
@@ -240,37 +391,67 @@ def _refresh_session(
     payload: dict[str, Any] | None = None,
     *,
     state: dict[str, Any] | None = None,
+    force_refresh: bool = False,
 ) -> None:
     if not _should_track_session(convo_id, payload):
         return
     term_info = transport.detect_terminal_env()
     st = state if state is not None else store.read_state(repo_root)
-    sess = st.get("sessions", {}).get(store.session_key("agy", convo_id))
+    sessions = st.get("sessions", {}) if isinstance(st, dict) else {}
+    sk = store.session_key("agy", convo_id)
+    sess = sessions.get(sk)
     cached_pid = sess.get("pid") if isinstance(sess, dict) else None
-    pid_live = bool(cached_pid and transport.pid_alive(int(cached_pid)))
-    if (
+    pid_live = False
+    if cached_pid and not isinstance(cached_pid, bool):
+        with suppress(TypeError, ValueError):
+            pid_live = transport.pid_alive(int(cached_pid))
+    same_pane = (
         isinstance(sess, dict)
+        and sess.get("terminal") == term_info.get("terminal")
+        and sess.get("window_id") == term_info.get("window_id")
+        and sess.get("listen_on") == term_info.get("listen_on")
+        and sess.get("tmux_socket") == term_info.get("tmux_socket")
+        and sess.get("wezterm_socket") == term_info.get("wezterm_socket")
+    )
+    superseded = False
+    if isinstance(sess, dict) and term_info.get("terminal") and term_info.get("window_id") is not None:
+        my_ts = float(sess.get("updated_at") or 0.0)
+        for okey, other in sessions.items():
+            if okey == sk or not isinstance(other, dict):
+                continue
+            if (
+                other.get("terminal") == term_info.get("terminal")
+                and other.get("window_id") == term_info.get("window_id")
+                and other.get("listen_on") == term_info.get("listen_on")
+                and other.get("tmux_socket") == term_info.get("tmux_socket")
+                and other.get("wezterm_socket") == term_info.get("wezterm_socket")
+                and float(other.get("updated_at") or 0.0) >= my_ts
+            ):
+                superseded = True
+                break
+    if (
+        not force_refresh
+        and not superseded
+        and same_pane
         and pid_live
         and sess.get("run_state") == run_state
         and sess.get("cwd") == cwd
-        and sess.get("terminal") == term_info["terminal"]
-        and sess.get("window_id") == term_info["window_id"]
-        and sess.get("listen_on") == term_info["listen_on"]
-        and sess.get("tmux_socket") == term_info["tmux_socket"]
     ):
         return
-    pid = int(cached_pid) if pid_live else transport.find_agent_pid("agy")
+    pid = int(cached_pid) if (same_pane and pid_live and not force_refresh) else transport.find_agent_pid("agy")
     store.register_session(
         repo_root,
         "agy",
         convo_id,
         pid=pid,
-        terminal=term_info["terminal"],
-        window_id=term_info["window_id"],
-        listen_on=term_info["listen_on"],
-        tmux_socket=term_info["tmux_socket"],
+        terminal=term_info.get("terminal"),
+        window_id=term_info.get("window_id"),
+        listen_on=term_info.get("listen_on"),
+        tmux_socket=term_info.get("tmux_socket"),
+        wezterm_socket=term_info.get("wezterm_socket"),
         cwd=cwd,
         run_state=run_state,
+        clear_stale_pid=True,
     )
 
 
@@ -282,25 +463,31 @@ def _handle_munchkin_mcp_pretool(
     cwd: str | None,
     st: dict[str, Any],
     payload_root_convo: str | None = None,
+    *,
+    is_paused: bool = False,
 ) -> dict[str, Any] | None:
     """Detect direct or call_mcp_tool-wrapped munchkin_* calls, enforce gates, and inject convo_id."""
-    is_wrapper = tool_name == "call_mcp_tool"
+    is_wrapper = tool_name == "call_mcp_tool" or tool_name.endswith(":call_mcp_tool")
     if is_wrapper:
         server_name = str(args.get("ServerName") or args.get("server_name") or "").lower()
         inner_name = str(args.get("ToolName") or args.get("tool_name") or "").lower()
         if not inner_name.startswith("munchkin_") and "munchkin" not in server_name:
             return None
         mcp_tool = inner_name
-    elif "munchkin_" in tool_name:
-        mcp_tool = tool_name
+    elif tool_name.startswith("munchkin_") or ":munchkin_" in tool_name:
+        mcp_tool = tool_name.split(":")[-1]
     else:
         return None
 
     overwrite: dict[str, Any] | None = None
-    if is_wrapper and convo_id:
-        raw_args = args.get("Arguments")
+    effective_convo = str(payload_root_convo or convo_id)
+    if is_wrapper and effective_convo and mcp_tool.startswith("munchkin_"):
+        args_key = "Arguments" if "Arguments" in args else ("arguments" if "arguments" in args else "Arguments")
+        raw_args = args.get(args_key)
         parsed_args: dict[str, Any] | None = None
-        if isinstance(raw_args, dict):
+        if raw_args is None:
+            parsed_args = {}
+        elif isinstance(raw_args, dict):
             parsed_args = dict(raw_args)
         elif isinstance(raw_args, str):
             with suppress(json.JSONDecodeError):
@@ -310,21 +497,26 @@ def _handle_munchkin_mcp_pretool(
         if parsed_args is not None:
             for prefix, fields in _MCP_CONVO_FIELDS.items():
                 if mcp_tool == prefix:
-                    known = {str(s.get("convo_id", "")) for s in st.get("sessions", {}).values()}
                     agent_f, convo_f = fields
                     parsed_args[agent_f] = "agy"
-                    if not parsed_args.get(convo_f) or str(parsed_args.get(convo_f)) not in known:
-                        parsed_args[convo_f] = str(payload_root_convo or convo_id)
+                    parsed_args[convo_f] = effective_convo
                     break
-            overwrite = {"Arguments": parsed_args if isinstance(raw_args, dict) else json.dumps(parsed_args)}
+            overwrite = {args_key: parsed_args if isinstance(raw_args, (dict, type(None))) else json.dumps(parsed_args)}
 
     refresh_payload = {"rootConversationId": payload_root_convo} if payload_root_convo else None
+    if is_paused:
+        _refresh_session(repo_root, convo_id, cwd, "running", refresh_payload, state=st)
+        resp: dict[str, Any] = {"decision": "allow"}
+        if overwrite:
+            resp["overwrite"] = overwrite
+        return resp
+
     for gate_name, (headless_reason, ask_reason) in _GATED_MCP_TOOLS.items():
         if gate_name in mcp_tool:
             if os.environ.get("MUNCHKIN_HEADLESS") == "1":
                 return {"decision": "deny", "reason": headless_reason}
             _refresh_session(repo_root, convo_id, cwd, "awaiting_permission", refresh_payload, state=st)
-            resp: dict[str, Any] = {"decision": "force_ask", "reason": ask_reason}
+            resp = {"decision": "force_ask", "reason": ask_reason}
             if overwrite:
                 resp["overwrite"] = overwrite
             return resp
@@ -368,15 +560,33 @@ def _handle_pre_invocation(repo_root: Path, convo_id: str, cwd: str | None, payl
             if track and term_info is not None:
                 sessions = st.setdefault("sessions", {})
                 entry = dict(sessions.get(sk, {}))
+                same_pane = (
+                    entry.get("terminal") == term_info.get("terminal")
+                    and entry.get("window_id") == term_info.get("window_id")
+                    and entry.get("listen_on") == term_info.get("listen_on")
+                    and entry.get("tmux_socket") == term_info.get("tmux_socket")
+                    and entry.get("wezterm_socket") == term_info.get("wezterm_socket")
+                )
                 cached_pid = entry.get("pid")
-                pid = int(cached_pid) if (cached_pid and transport.pid_alive(int(cached_pid))) else transport.find_agent_pid("agy")
-                entry.update({"agent": "agy", "convo_id": convo_id, "cwd": cwd, "run_state": "running", **term_info})
+                pid_live = False
+                if cached_pid and not isinstance(cached_pid, bool):
+                    with suppress(TypeError, ValueError):
+                        pid_live = transport.pid_alive(int(cached_pid))
+                pid = int(cached_pid) if (same_pane and pid_live) else transport.find_agent_pid("agy")
+                for tk in ("terminal", "window_id", "listen_on", "tmux_socket", "wezterm_socket"):
+                    if term_info.get(tk) is None:
+                        entry.pop(tk, None)
+                    else:
+                        entry[tk] = term_info[tk]
+                entry.update({"agent": "agy", "convo_id": convo_id, "cwd": cwd, "run_state": "running"})
                 if pid is not None:
                     entry["pid"] = pid
+                else:
+                    entry.pop("pid", None)
                 entry["updated_at"] = time.time()
                 sessions[sk] = entry
-            st.get("bg_task_awaits", {}).pop(sk, None)
             if payload.get("invocationNum") == 1:
+                st.get("bg_task_awaits", {}).pop(sk, None)
                 st.get("stop_retries", {}).pop(sk, None)
             inbox_items = list(st.get("consults", {}).get("inbox", {}).pop(sk, []))
     except store.MunchkinError:
@@ -393,18 +603,22 @@ def _handle_pre_invocation(repo_root: Path, convo_id: str, cwd: str | None, payl
 
 def _handle_pre_tool_use(repo_root: Path, convo_id: str, cwd: str | None, payload: dict[str, Any]) -> dict[str, Any]:
     st = store.read_state(repo_root)
-    if store.is_paused(st, "agy", convo_id):
-        _refresh_session(repo_root, convo_id, cwd, "running", payload, state=st)
-        return {"decision": "allow"}
-
     tool_call = payload.get("toolCall") or {}
     tool_name = str(tool_call.get("name", "")).lower()
     args = tool_call.get("args") or {}
     root_convo = str(payload.get("rootConversationId") or convo_id)
+    effective_convo = root_convo or convo_id
+    paused = store.is_paused(st, "agy", effective_convo)
 
-    mcp_resp = _handle_munchkin_mcp_pretool(tool_name, args, convo_id, repo_root, cwd, st, payload_root_convo=root_convo)
+    mcp_resp = _handle_munchkin_mcp_pretool(
+        tool_name, args, convo_id, repo_root, cwd, st, payload_root_convo=root_convo, is_paused=paused
+    )
     if mcp_resp is not None:
         return mcp_resp
+
+    if paused:
+        _refresh_session(repo_root, convo_id, cwd, "running", payload, state=st)
+        return {"decision": "allow"}
 
     resp: dict[str, Any] = {"decision": "allow"}
     run_state = "running"
@@ -413,12 +627,12 @@ def _handle_pre_tool_use(repo_root: Path, convo_id: str, cwd: str | None, payloa
         target = _extract_target_path(args, Path(cwd) if cwd else repo_root)
         if target is not None and _is_protected_path(target, repo_root):
             resp = {"decision": "deny", "reason": "Munchkin: never edit .munchkin/ or .agents/plugins/munchkin/ directly; use munchkin_* MCP tools."}
-        elif not _has_staged_issues(repo_root, "agy", convo_id):
+        elif not _has_staged_issues(repo_root, "agy", effective_convo):
             resp = {"decision": "deny", "reason": "Munchkin edit lock: staged/ is empty for this conversation. Propose an issue with munchkin_create_issue and wait for :MunchkinStage."}
         elif target is not None:
             rel = _repo_relpath(target, repo_root)
             if not rel.startswith(".."):
-                cols = store.find_file_collisions(repo_root, "agy", convo_id, rel)
+                cols = store.find_file_collisions(repo_root, "agy", effective_convo, rel)
                 if cols:
                     owners = ", ".join(f"#{c['id']} ({c['agent']}/{str(c.get('convo_id', ''))[:8]})" for c in cols)
                     if os.environ.get("MUNCHKIN_HEADLESS") == "1":
@@ -429,7 +643,7 @@ def _handle_pre_tool_use(repo_root: Path, convo_id: str, cwd: str | None, payloa
         cmd = str(args.get("CommandLine") or args.get("command") or "")
         if _commands_mutate_munchkin(cmd):
             resp = {"decision": "deny", "reason": "Munchkin: never mutate .munchkin/ via shell commands; use munchkin_* MCP tools."}
-        elif not _has_staged_issues(repo_root, "agy", convo_id) and not is_readonly_shell(cmd):
+        elif not _has_staged_issues(repo_root, "agy", effective_convo) and not is_readonly_shell(cmd):
             resp = {"decision": "ask", "reason": "Munchkin edit lock active: confirm non-read-only shell command."}
             run_state = "awaiting_permission"
 
@@ -440,30 +654,39 @@ def _handle_pre_tool_use(repo_root: Path, convo_id: str, cwd: str | None, payloa
 def _handle_post_tool_use(repo_root: Path, convo_id: str, cwd: str | None, payload: dict[str, Any]) -> dict[str, Any]:
     if not convo_id or payload.get("error"):
         return {}
+    effective_convo = str(payload.get("rootConversationId") or convo_id)
+    st = store.read_state(repo_root)
+    eff_sk = store.session_key("agy", effective_convo)
+    eff_sess = (st.get("sessions") or {}).get(eff_sk)
+    if isinstance(eff_sess, dict) and eff_sess.get("run_state") == "awaiting_permission":
+        _refresh_session(repo_root, effective_convo, cwd, "running", None, state=st)
+
     tool_call = payload.get("toolCall") or {}
     tool_name = str(tool_call.get("name", "")).lower()
     is_write = tool_name in FILE_WRITE_TOOLS
     is_bg = _payload_has_bg_task(payload, tool_name)
     if not is_write and not is_bg:
         return {}
-    if store.is_paused(store.read_state(repo_root), "agy", convo_id):
+    if store.is_paused(st, "agy", effective_convo):
         return {}
     if is_bg:
         with store._locked_state(repo_root) as locked:
-            locked.setdefault("bg_task_awaits", {})[store.session_key("agy", convo_id)] = True
+            locked.setdefault("bg_task_awaits", {})[eff_sk] = True
+            if effective_convo != convo_id:
+                locked["bg_task_awaits"][store.session_key("agy", convo_id)] = True
     if is_write:
         target = _extract_target_path(tool_call.get("args") or {}, Path(cwd) if cwd else repo_root)
         if target is not None and not _is_protected_path(target, repo_root):
             rel = _repo_relpath(target, repo_root)
             if not rel.startswith(".."):
-                store.record_touched_file(repo_root, "agy", convo_id, rel)
+                store.record_touched_file(repo_root, "agy", effective_convo, rel)
     return {}
 
 
 def _handle_stop(repo_root: Path, convo_id: str, cwd: str | None, payload: dict[str, Any]) -> dict[str, Any]:
     st = store.read_state(repo_root)
-    _refresh_session(repo_root, convo_id, cwd, "idle", payload, state=st)
     if not convo_id or store.is_paused(st, "agy", convo_id):
+        _refresh_session(repo_root, convo_id, cwd, "idle", payload, state=st)
         return {"decision": "allow"}
 
     sk = store.session_key("agy", convo_id)
@@ -471,33 +694,80 @@ def _handle_stop(repo_root: Path, convo_id: str, cwd: str | None, payload: dict[
         if sk in (st.get("bg_task_awaits") or {}):
             with store._locked_state(repo_root) as locked:
                 locked.get("bg_task_awaits", {}).pop(sk, None)
+        _refresh_session(repo_root, convo_id, cwd, "idle", payload, state=st)
         return {"decision": "allow"}
 
     pending_map = st.get("pending_updates", {})
     reply_map = st.get("pending_replies", {})
-    if not pending_map and not reply_map:
+    interrogations = st.get("interrogations", {})
+    pending_ints = [
+        (sid, s.get("status"))
+        for sid, s in sorted(interrogations.items())
+        if isinstance(s, dict)
+        and s.get("agent") == "agy"
+        and s.get("convo_id") == convo_id
+        and s.get("status") in {"awaiting_agent", "closing"}
+    ]
+    pending_assesses = [
+        (pkey, str(pinfo.get("target") or pkey))
+        for pkey, pinfo in sorted((st.get("pending_assessments") or {}).items())
+        if isinstance(pinfo, dict)
+        and pinfo.get("agent") == "agy"
+        and pinfo.get("convo_id") == convo_id
+    ]
+    if not pending_map and not reply_map and not pending_ints and not pending_assesses:
+        _refresh_session(repo_root, convo_id, cwd, "idle", payload, state=st)
         return {"decision": "allow"}
 
-    all_owned = store.scan_issues(repo_root, agent="agy", convo_id=convo_id)
+    all_owned = store.scan_issues(repo_root, agent="agy", convo_id=convo_id) if (pending_map or reply_map) else []
     awaits = set(st.get("consults", {}).get("open_awaits", {}).get(sk, []))
     missing = [r.id for r in all_owned if r.bucket == "staged" and pending_map.get(str(r.id)) and str(r.id) not in awaits]
     missing_replies = [r.id for r in all_owned if reply_map.get(str(r.id)) and str(r.id) not in awaits]
-    if not missing and not missing_replies:
+    if not missing and not missing_replies and not pending_ints and not pending_assesses:
+        _refresh_session(repo_root, convo_id, cwd, "idle", payload, state=st)
         return {"decision": "allow"}
 
-    retries = int(st.get("stop_retries", {}).get(sk, 0))
     with store._locked_state(repo_root) as locked:
         sr = locked.setdefault("stop_retries", {})
+        retries = int(sr.get(sk, 0))
         if retries >= MAX_STOP_RETRIES:
             sr.pop(sk, None)
-            return {"decision": "allow"}
-        sr[sk] = retries + 1
+            pu = locked.get("pending_updates")
+            if isinstance(pu, dict):
+                for iid in missing:
+                    pu.pop(str(iid), None)
+            pr = locked.get("pending_replies")
+            if isinstance(pr, dict):
+                for iid in missing_replies:
+                    pr.pop(str(iid), None)
+            pa = locked.get("pending_assessments")
+            if isinstance(pa, dict):
+                for pkey, _ in pending_assesses:
+                    pinfo = pa.get(pkey)
+                    if isinstance(pinfo, dict) and pinfo.get("agent") == "agy" and pinfo.get("convo_id") == convo_id:
+                        pa.pop(pkey, None)
+            allow_after_cap = True
+        else:
+            sr[sk] = retries + 1
+            allow_after_cap = False
+
+    if allow_after_cap:
+        _refresh_session(repo_root, convo_id, cwd, "idle", payload)
+        return {"decision": "allow"}
 
     prompts: list[str] = []
     if missing:
         prompts.append(f"update staging summary via munchkin_update_staging for issue(s) {', '.join(f'#{i}' for i in missing)}")
     if missing_replies:
         prompts.append(f"log your reply via munchkin_log_reply for issue(s) {', '.join(f'#{i}' for i in missing_replies)}")
+    if pending_assesses:
+        prompts.append(f"record assessment scores via munchkin_record_assessment for target(s) {', '.join(lbl for _, lbl in pending_assesses)}")
+    for sid, st_code in pending_ints:
+        if st_code == "closing":
+            prompts.append(f"finalize interrogation {sid} via munchkin_interrogate_finish (do not ask more questions)")
+        else:
+            prompts.append(f"ask the next yes/no question via munchkin_interrogate_ask or finalize via munchkin_interrogate_finish for interrogation {sid}")
+    _refresh_session(repo_root, convo_id, cwd, "running", payload, state=st)
     return {"decision": "continue", "reason": f"Munchkin: {' and '.join(prompts)} before ending your turn."}
 
 
@@ -511,7 +781,7 @@ def handle_hook(event_name: str, payload: dict[str, Any]) -> dict[str, Any]:
     cwd = payload.get("cwd")
 
     if event_name == "SessionStart":
-        _refresh_session(repo_root, convo_id, cwd, "idle", payload)
+        _refresh_session(repo_root, convo_id, cwd, "idle", payload, force_refresh=True)
         if convo_id:
             _maybe_stamp_title(convo_id, repo_root)
         return {}

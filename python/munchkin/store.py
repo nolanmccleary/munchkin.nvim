@@ -11,20 +11,28 @@ import shutil
 import signal
 import subprocess
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from . import plugin_gen
-from .yaml_io import atomic_write_text, dumps_issue_yaml, loads_issue_yaml, slugify
+from .yaml_io import (
+    atomic_write_text,
+    dumps_intent_yaml,
+    dumps_issue_yaml,
+    loads_intent_yaml,
+    loads_issue_yaml,
+    slugify,
+)
 
 BUCKETS = ("issues", "staged", "fixed")
 MAX_CONSULT_ROUNDS = 6
+MAX_INTERROGATE_QUESTIONS = 20
 
-_SKIP_ROOT_DIRS = frozenset({"consults", ".logs"})
+_SKIP_ROOT_DIRS = frozenset({"consults", ".logs", ".locks"})
 _EMPTY_FILES_TOUCHED_RE = re.compile(r"^files_touched:\s*\[\s*\]\s*$", re.M)
-_MCP_CMD_RE = re.compile(r"\bmunchkin\.cli\b.*\bmcp\b")
+_MCP_CMD_RE = re.compile(r"\bmunchkin\.cli\s+mcp(?:\s|$)")
 _MCP_REPO_RE = re.compile(r"--repo(?:\s+|=)(.+)$")
 _HISTORY_HDR_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2})\] (.+?):\s*$")
 _LEGACY_CONSULT_RE = re.compile(r"^([A-Za-z0-9_-]+ \([^)]+\)): (.*)$")
@@ -39,6 +47,24 @@ class MunchkinError(RuntimeError):
     """Domain error with user-facing message."""
 
 
+def _validate_id_segment(val: Any, field_name: str) -> str:
+    if isinstance(val, bool) or val is None:
+        raise MunchkinError(f"Invalid {field_name}: must be a non-empty identifier.")
+    s = str(val).strip()
+    if not s or s in {".", ".."} or s.startswith(".") or "/" in s or "\\" in s or "\0" in s:
+        raise MunchkinError(f"Invalid {field_name} '{val}': path separators and dot-segments are disallowed.")
+    return s
+
+
+def _parse_int_id(val: Any, field_name: str = "issue_id") -> int:
+    if isinstance(val, bool) or val is None:
+        raise MunchkinError(f"Invalid {field_name}: expected integer.")
+    try:
+        return int(val)
+    except (TypeError, ValueError) as exc:
+        raise MunchkinError(f"Invalid {field_name} '{val}': expected integer.") from exc
+
+
 @dataclass
 class IssueRecord:
     id: int
@@ -49,16 +75,20 @@ class IssueRecord:
     data: dict[str, Any]
 
     def summary_dict(self) -> dict[str, Any]:
+        raw_title = self.data.get("title")
+        raw_hist = self.data.get("ownership_history")
+        raw_files = self.data.get("files_touched")
+        raw_assignee = self.data.get("assignee")
         return {
             "id": self.id,
-            "title": self.data.get("title", ""),
+            "title": "" if raw_title is None else str(raw_title),
             "fixed": bool(self.data.get("fixed", False)),
             "bucket": self.bucket,
             "agent": self.agent,
             "convo_id": self.convo_id,
-            "assignee": self.data.get("assignee"),
-            "ownership_history": self.data.get("ownership_history", []),
-            "files_touched": self.data.get("files_touched", []),
+            "assignee": raw_assignee if isinstance(raw_assignee, dict) else None,
+            "ownership_history": list(raw_hist) if isinstance(raw_hist, list) else [],
+            "files_touched": [str(f) for f in raw_files if f] if isinstance(raw_files, list) else [],
             "path": str(self.path),
         }
 
@@ -87,6 +117,18 @@ def consult_path(repo_root: Path, issue_id: int) -> Path:
     return munchkin_dir(repo_root) / "consults" / f"{issue_id}.convo.txt"
 
 
+def intent_path(repo_root: Path) -> Path:
+    return munchkin_dir(repo_root) / "intent.yaml"
+
+
+def intent_log_path(repo_root: Path) -> Path:
+    return munchkin_dir(repo_root) / "intent.log.txt"
+
+
+def assess_path(repo_root: Path) -> Path:
+    return munchkin_dir(repo_root) / "assess.json"
+
+
 def is_initialized(repo_root: Path) -> bool:
     return munchkin_dir(repo_root).is_dir() and state_path(repo_root).is_file()
 
@@ -106,7 +148,10 @@ def _default_state() -> dict[str, Any]:
         "paused": False,
         "paused_sessions": [],
         "next_issue_id": 0,
+        "next_interrogate_id": 1,
         "sessions": {},
+        "interrogations": {},
+        "pending_assessments": {},
         "last_processed_comments_hash": {},
         "pending_updates": {},
         "pending_replies": {},
@@ -119,17 +164,49 @@ def _default_state() -> dict[str, Any]:
     }
 
 
+def _quarantine_corrupt_state(sp: Path) -> None:
+    if not sp.is_file():
+        return
+    corrupt_path = sp.with_name(f".state.json.corrupt.{int(time.time())}")
+    with suppress(OSError):
+        sp.replace(corrupt_path)
+
+
 def _read_state_unlocked(repo_root: Path) -> dict[str, Any]:
     sp = state_path(repo_root)
     if not sp.is_file():
         return _default_state()
-    raw = json.loads(sp.read_text(encoding="utf-8"))
+    try:
+        raw = json.loads(sp.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        _quarantine_corrupt_state(sp)
+        return _default_state()
+    if not isinstance(raw, dict):
+        _quarantine_corrupt_state(sp)
+        return _default_state()
+
     base = _default_state()
-    for k, v in raw.items():
-        if k == "consults" and isinstance(v, dict):
-            base["consults"].update(v)
-        else:
-            base[k] = v
+    for k, default_val in base.items():
+        if k not in raw:
+            continue
+        v = raw[k]
+        if k == "consults":
+            if isinstance(v, dict):
+                for ck in ("open_awaits", "inbox", "rounds"):
+                    if isinstance(v.get(ck), dict):
+                        base["consults"][ck] = v[ck]
+        elif isinstance(default_val, bool):
+            if isinstance(v, bool):
+                base[k] = v
+        elif isinstance(default_val, int):
+            if isinstance(v, int) and not isinstance(v, bool):
+                base[k] = v
+        elif isinstance(default_val, list):
+            if isinstance(v, list):
+                base[k] = v
+        elif isinstance(default_val, dict):
+            if isinstance(v, dict):
+                base[k] = v
     return base
 
 
@@ -139,17 +216,31 @@ def _locked_state(repo_root: Path) -> Iterator[dict[str, Any]]:
         raise MunchkinError("Munchkin is not initialized in this repo. Run :MunchkinInit first.")
     lp = lock_path(repo_root)
     lp.parent.mkdir(parents=True, exist_ok=True)
-    with open(lp, "a+", encoding="utf-8") as lock_fh:
+    while True:
+        lock_fh = open(lp, "a+", encoding="utf-8")
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
         try:
-            st = _read_state_unlocked(repo_root)
-            before_raw = json.dumps(st, indent=2, sort_keys=True) + "\n"
-            yield st
-            after_raw = json.dumps(st, indent=2, sort_keys=True) + "\n"
-            if after_raw != before_raw:
-                atomic_write_text(state_path(repo_root), after_raw)
-        finally:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            fd_st = os.fstat(lock_fh.fileno())
+            with suppress(OSError):
+                p_st = lp.stat()
+                if (fd_st.st_ino, fd_st.st_dev) == (p_st.st_ino, p_st.st_dev):
+                    break
+        except OSError:
+            pass
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        lock_fh.close()
+        lp.parent.mkdir(parents=True, exist_ok=True)
+
+    try:
+        st = _read_state_unlocked(repo_root)
+        before_raw = json.dumps(st, indent=2, sort_keys=True) + "\n"
+        yield st
+        after_raw = json.dumps(st, indent=2, sort_keys=True) + "\n"
+        if after_raw != before_raw and state_path(repo_root).parent.is_dir():
+            atomic_write_text(state_path(repo_root), after_raw)
+    finally:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        lock_fh.close()
 
 
 def read_state(repo_root: Path) -> dict[str, Any]:
@@ -208,10 +299,10 @@ def _iter_convo_dirs(
 def _parse_yaml_record(ypath: Path, bucket: str, agent: str, convo_id: str) -> IssueRecord | None:
     try:
         data = loads_issue_yaml(ypath.read_text(encoding="utf-8"))
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
     raw_id = data.get("id")
-    if not isinstance(raw_id, int):
+    if not isinstance(raw_id, int) or isinstance(raw_id, bool):
         prefix = ypath.stem.split("-", 1)[0]
         if not prefix.isdigit():
             return None
@@ -319,6 +410,58 @@ def _reconcile_state_dict(
                     open_awaits[sk] = kept
                 else:
                     del open_awaits[sk]
+
+    inbox = consults.setdefault("inbox", {})
+    for sk, msgs in list(inbox.items()):
+        if not isinstance(msgs, list):
+            del inbox[sk]
+            changed = True
+            continue
+        kept_msgs = [m for m in msgs if isinstance(m, dict) and str(m.get("issue_id")) in live_ids]
+        if len(kept_msgs) != len(msgs):
+            changed = True
+            if kept_msgs:
+                inbox[sk] = kept_msgs
+            else:
+                del inbox[sk]
+
+    interrogations = st.get("interrogations", {})
+    if isinstance(interrogations, dict):
+        for sid, isess in list(interrogations.items()):
+            if (
+                isinstance(isess, dict)
+                and isess.get("scope") == "issue"
+                and isess.get("issue_id") is not None
+                and str(isess.get("issue_id")) not in live_ids
+            ):
+                del interrogations[sid]
+                changed = True
+
+    pending_assesses = st.get("pending_assessments", {})
+    if isinstance(pending_assesses, dict):
+        root_res = repo_root.resolve()
+        for pkey, pinfo in list(pending_assesses.items()):
+            if not isinstance(pinfo, dict):
+                del pending_assesses[pkey]
+                changed = True
+                continue
+            tgt_exists = True
+            if pkey != ".":
+                with suppress(OSError):
+                    tgt_exists = (root_res / str(pkey)).exists()
+            pfiles = pinfo.get("files") or []
+            kept_files = [str(fp) for fp in pfiles if (root_res / str(fp)).is_file()]
+            if not tgt_exists or (pfiles and not kept_files):
+                del pending_assesses[pkey]
+                changed = True
+            elif len(kept_files) != len(pfiles):
+                pinfo["files"] = kept_files
+                changed = True
+
+    max_live_id = max((iid for iid, _ in items), default=-1)
+    if int(st.get("next_issue_id", 0)) <= max_live_id:
+        st["next_issue_id"] = max_live_id + 1
+        changed = True
     return changed
 
 
@@ -429,12 +572,21 @@ def _toggle_pause(repo_root: Path, target: str | None, *, pausing: bool) -> dict
             st["paused"] = pausing
             if not pausing:
                 st["paused_sessions"] = []
+                for sess in st.get("sessions", {}).values():
+                    if isinstance(sess, dict) and sess.get("run_state") in {"running", "awaiting_permission"}:
+                        sess["run_state"] = "idle"
+                        sess["updated_at"] = time.time()
             return {"ok": True, "paused": pausing, "paused_sessions": list(st.get("paused_sessions", []))}
         agent, cid = resolve_session_target(repo_root, target, state=st)
         sk = session_key(agent, cid)
         cur = set(st.get("paused_sessions") or [])
         cur.add(sk) if pausing else cur.discard(sk)
         st["paused_sessions"] = sorted(cur)
+        if not pausing:
+            sess = st.get("sessions", {}).get(sk)
+            if isinstance(sess, dict) and sess.get("run_state") in {"running", "awaiting_permission"}:
+                sess["run_state"] = "idle"
+                sess["updated_at"] = time.time()
         key_name = "paused_session" if pausing else "resumed_session"
         return {
             "ok": True,
@@ -450,7 +602,7 @@ def pause_env(repo_root: Path, target: str | None = None) -> dict[str, Any]:
 
 
 def resume_env(repo_root: Path, target: str | None = None) -> dict[str, Any]:
-    """Resume Munchkin hook enforcement repo-wide or for one conversation."""
+    """Resume Munchkin hook enforcement (and clear wedged run_state) repo-wide or for one conversation."""
     return _toggle_pause(repo_root, target, pausing=False)
 
 
@@ -458,16 +610,35 @@ def clear_env(repo_root: Path) -> dict[str, Any]:
     """Destroy `.munchkin/` and plugin artifacts while preserving user files."""
     m_dir = munchkin_dir(repo_root)
     if m_dir.exists():
-        shutil.rmtree(m_dir)
+        lp = lock_path(repo_root)
+        if lp.exists() or lp.parent.is_dir():
+            with open(lp, "a+", encoding="utf-8") as lock_fh:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    sp = state_path(repo_root)
+                    if sp.exists():
+                        sp.unlink()
+                    if m_dir.exists():
+                        shutil.rmtree(m_dir)
+                finally:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        else:
+            shutil.rmtree(m_dir)
     plugin_gen.clear_plugin_and_markers(repo_root)
     return {"ok": True, "cleared": True}
 
 
-def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
+def _pid_alive(pid: int | None) -> bool:
+    if pid is None or isinstance(pid, bool):
         return False
     try:
-        os.kill(pid, 0)
+        ip = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if ip <= 0:
+        return False
+    try:
+        os.kill(ip, 0)
         return True
     except ProcessLookupError:
         return False
@@ -478,11 +649,17 @@ def _pid_alive(pid: int) -> bool:
 
 
 def _live_mcp_pids(st: dict[str, Any], *, exclude: int | None = None) -> set[int]:
-    return {
-        int(p)
-        for p in (st.get("mcp_pids") or [])
-        if int(p) > 0 and int(p) != exclude and _pid_alive(int(p))
-    }
+    out: set[int] = set()
+    for p in (st.get("mcp_pids") or []):
+        if isinstance(p, bool) or not isinstance(p, (int, str)):
+            continue
+        try:
+            ip = int(p)
+        except (TypeError, ValueError):
+            continue
+        if ip > 0 and ip != exclude and _pid_alive(ip):
+            out.add(ip)
+    return out
 
 
 def register_mcp_pid(repo_root: Path, pid: int) -> None:
@@ -501,7 +678,7 @@ def unregister_mcp_pid(repo_root: Path, pid: int) -> None:
         st["mcp_pids"] = sorted(_live_mcp_pids(st, exclude=int(pid)))
 
 
-def _discover_mcp_pids(repo_root: Path) -> list[int]:
+def _discover_mcp_pids_checked(repo_root: Path) -> tuple[bool, list[int]]:
     """Discover running `munchkin.cli mcp --repo <repo>` PIDs via untruncated `ps`."""
     try:
         proc = subprocess.run(
@@ -512,9 +689,9 @@ def _discover_mcp_pids(repo_root: Path) -> list[int]:
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        return []
+        return False, []
     if proc.returncode != 0:
-        return []
+        return False, []
     target_repo = str(repo_root.resolve())
     self_pid = os.getpid()
     found: set[int] = set()
@@ -541,7 +718,12 @@ def _discover_mcp_pids(repo_root: Path) -> list[int]:
                 found.add(pid)
         except OSError:
             continue
-    return sorted(found)
+    return True, sorted(found)
+
+
+def _discover_mcp_pids(repo_root: Path) -> list[int]:
+    """Return discovered `munchkin.cli mcp --repo <repo>` PIDs."""
+    return _discover_mcp_pids_checked(repo_root)[1]
 
 
 def restart_env(
@@ -556,7 +738,7 @@ def restart_env(
         raise MunchkinError("Munchkin is not initialized in this repo. Run :MunchkinInit first.")
     plugin_dir = plugin_gen.install_agy_plugin(repo_root, munchkin_root, python_exe=python_exe)
     plugin_gen.add_git_excludes(repo_root)
-    discovered = _discover_mcp_pids(repo_root)
+    ps_ok, discovered = _discover_mcp_pids_checked(repo_root)
 
     signaled: list[int] = []
     untracked: list[int] = []
@@ -564,9 +746,10 @@ def restart_env(
         seq = int(st.get("mcp_reload_seq", 0)) + 1
         st["mcp_reload_seq"] = seq
         live_pids = sorted(_live_mcp_pids(st))
-        live_set = set(live_pids)
-        untracked = sorted(p for p in discovered if p not in live_set)
-        targets = sorted(live_set | set(untracked)) if hard else live_pids
+        verified_live = sorted(set(live_pids) & set(discovered)) if ps_ok else live_pids
+        verified_set = set(verified_live)
+        untracked = sorted(p for p in discovered if p not in verified_set)
+        targets = sorted(verified_set | set(untracked)) if hard else verified_live
         sig = signal.SIGTERM if hard else getattr(signal, "SIGUSR1", None)
         if sig is not None:
             for p in targets:
@@ -575,7 +758,18 @@ def restart_env(
                     signaled.append(p)
                 except OSError:
                     pass
-        st["mcp_pids"] = [] if hard else live_pids
+        st["mcp_pids"] = [] if hard else verified_live
+
+    if hard:
+        warning = "Hard stop sent SIGTERM to MCP server(s); restart active agy session(s) to reconnect munchkin_munchkin."
+    elif untracked:
+        n_u = len(untracked)
+        warning = (
+            f"Found {n_u} legacy untracked MCP {'process' if n_u == 1 else 'processes'} that cannot hot-reload; "
+            "restart agy cleanly (do NOT run :MunchkinRestart! during a live agy session)."
+        )
+    else:
+        warning = ""
 
     return {
         "ok": True,
@@ -583,6 +777,7 @@ def restart_env(
         "reload_seq": seq,
         "signaled_pids": signaled,
         "untracked_pids": untracked,
+        "warning": warning,
         "plugin_dir": str(plugin_dir),
     }
 
@@ -597,12 +792,16 @@ def register_session(
     window_id: str | None = None,
     listen_on: str | None = None,
     tmux_socket: str | None = None,
+    wezterm_socket: str | None = None,
     cwd: str | None = None,
     run_state: str | None = None,
+    clear_stale_pid: bool = False,
 ) -> None:
     """Upsert live session/terminal metadata in `.state.json`."""
     if not is_initialized(repo_root):
         return
+    clean_agent = _validate_id_segment(agent, "agent")
+    clean_convo = _validate_id_segment(convo_id, "convo_id")
     updates = {
         k: v
         for k, v in (
@@ -611,6 +810,7 @@ def register_session(
             ("window_id", window_id),
             ("listen_on", listen_on),
             ("tmux_socket", tmux_socket),
+            ("wezterm_socket", wezterm_socket),
             ("cwd", cwd),
             ("run_state", run_state),
         )
@@ -618,10 +818,22 @@ def register_session(
     }
     with _locked_state(repo_root) as st:
         sessions = st.setdefault("sessions", {})
-        key = session_key(agent, convo_id)
+        key = session_key(clean_agent, clean_convo)
         entry = dict(sessions.get(key, {}))
-        entry["agent"] = agent
-        entry["convo_id"] = convo_id
+        entry["agent"] = clean_agent
+        entry["convo_id"] = clean_convo
+        term_keys = ("window_id", "listen_on", "tmux_socket", "wezterm_socket")
+        if terminal is not None and entry.get("terminal") and terminal != entry.get("terminal"):
+            for tk in term_keys:
+                entry.pop(tk, None)
+            if pid is None:
+                entry.pop("pid", None)
+        if terminal is not None:
+            for tk in term_keys:
+                if tk not in updates:
+                    entry.pop(tk, None)
+        if clear_stale_pid and pid is None:
+            entry.pop("pid", None)
         entry.update(updates)
         entry["updated_at"] = time.time()
         sessions[key] = entry
@@ -640,12 +852,20 @@ def create_issue(
     user_message: str | None = None,
 ) -> IssueRecord:
     """Create a new issue YAML in `.munchkin/<agent>/<convo_id>/issues/`."""
+    clean_agent = _validate_id_segment(agent, "agent")
+    clean_convo = _validate_id_segment(convo_id, "convo_id")
+    clean_assignee: dict[str, str] | None = None
+    if assignee:
+        clean_assignee = {
+            "agent": _validate_id_segment(assignee.get("agent"), "assignee_agent"),
+            "convo_id": _validate_id_segment(assignee.get("convo_id"), "assignee_convo_id"),
+        }
     with _locked_state(repo_root) as st:
         _reconcile_state_dict(repo_root, st)
         issue_id = int(st.get("next_issue_id", 0))
         st["next_issue_id"] = issue_id + 1
 
-        target_dir = munchkin_dir(repo_root) / agent / convo_id / "issues"
+        target_dir = munchkin_dir(repo_root) / clean_agent / clean_convo / "issues"
         target_dir.mkdir(parents=True, exist_ok=True)
         ypath = target_dir / f"{issue_id}-{slugify(title)}.yaml"
 
@@ -657,16 +877,16 @@ def create_issue(
             "issue_summary": issue_summary,
             "proposed_fix": proposed_fix,
         }
-        if assignee:
-            data["assignee"] = {"agent": assignee["agent"], "convo_id": assignee["convo_id"]}
+        if clean_assignee:
+            data["assignee"] = clean_assignee
         atomic_write_text(ypath, dumps_issue_yaml(data))
-        stashed = str(st.get("pending_issue_prompts", {}).pop(session_key(agent, convo_id), "") or "").strip()
+        stashed = str(st.get("pending_issue_prompts", {}).pop(session_key(clean_agent, clean_convo), "") or "").strip()
         init_user = str(user_message or "").strip() or stashed
         if init_user:
             append_history(repo_root, issue_id, "user", init_user, role="user")
         init_body = f"Title: {title}\nSummary: {issue_summary.strip()}\nProposed Fix: {proposed_fix.strip()}"
-        append_history(repo_root, issue_id, f"{agent} ({convo_id[:8]})", init_body, role="agent")
-        return IssueRecord(id=issue_id, bucket="issues", agent=agent, convo_id=convo_id, path=ypath, data=data)
+        append_history(repo_root, issue_id, f"{clean_agent} ({clean_convo[:8]})", init_body, role="agent")
+        return IssueRecord(id=issue_id, bucket="issues", agent=clean_agent, convo_id=clean_convo, path=ypath, data=data)
 
 
 def get_issue(repo_root: Path, issue_id: int) -> IssueRecord:
@@ -918,22 +1138,109 @@ def _preflight_group(
     return None
 
 
+def _capture_issue_snap(repo_root: Path, st: dict[str, Any], rec: IssueRecord, sk: str) -> dict[str, Any]:
+    cpath = consult_path(repo_root, rec.id)
+    c_existed = cpath.is_file()
+    c_prev_size = cpath.stat().st_size if c_existed else 0
+    try:
+        orig_text = rec.path.read_text(encoding="utf-8")
+    except OSError:
+        orig_text = dumps_issue_yaml(rec.data)
+    sid = str(rec.id)
+    pending_u = st.get("pending_updates") or {}
+    hashes = st.get("last_processed_comments_hash") or {}
+    retries = st.get("stop_retries") or {}
+    return {
+        "id": rec.id,
+        "orig_path": rec.path,
+        "orig_text": orig_text,
+        "new_path": rec.path,
+        "cpath": cpath,
+        "c_existed": c_existed,
+        "c_prev_size": c_prev_size,
+        "c_expected_size": c_prev_size,
+        "had_pending": sid in pending_u,
+        "prev_pending": pending_u.get(sid),
+        "had_hash": sid in hashes,
+        "prev_hash": hashes.get(sid),
+        "sk": sk,
+        "had_retry": sk in retries,
+        "prev_retry": retries.get(sk),
+    }
+
+
+def _finalize_snap(snap: dict[str, Any], new_path: Path) -> None:
+    snap["new_path"] = new_path
+    cpath = snap["cpath"]
+    snap["c_expected_size"] = cpath.stat().st_size if cpath.is_file() else 0
+
+
+def _rollback_snaps(repo_root: Path, snaps: list[dict[str, Any]]) -> bool:
+    if not snaps:
+        return False
+    with _locked_state(repo_root) as st:
+        pending_u = st.setdefault("pending_updates", {})
+        hashes = st.setdefault("last_processed_comments_hash", {})
+        retries = st.setdefault("stop_retries", {})
+        for s in snaps:
+            orig_path: Path = s["orig_path"]
+            new_path: Path = s["new_path"]
+            atomic_write_text(orig_path, s["orig_text"])
+            if new_path != orig_path and new_path.exists():
+                new_path.unlink(missing_ok=True)
+            cpath: Path = s["cpath"]
+            if s["c_expected_size"] != s["c_prev_size"] and cpath.is_file():
+                with suppress(OSError):
+                    if cpath.stat().st_size == s["c_expected_size"]:
+                        if s["c_existed"]:
+                            with cpath.open("rb+") as fh:
+                                fh.truncate(s["c_prev_size"])
+                        else:
+                            cpath.unlink(missing_ok=True)
+            sid = str(s["id"])
+            if s["had_pending"]:
+                pending_u[sid] = s["prev_pending"]
+            else:
+                pending_u.pop(sid, None)
+            if s["had_hash"]:
+                hashes[sid] = s["prev_hash"]
+            else:
+                hashes.pop(sid, None)
+            sk = s["sk"]
+            if s["had_retry"]:
+                retries[sk] = s["prev_retry"]
+            else:
+                retries.pop(sk, None)
+    return True
+
+
 def _run_kicks(
     repo_root: Path,
     kicks: list[tuple[tuple[str, str], str, dict[str, Any], list[IssueRecord]]],
     aborted: list[dict[str, Any]],
     dispatch_fn: Callable[[Path, str, str, str, dict[str, Any], list[IssueRecord]], dict[str, Any]],
-) -> tuple[bool, list[dict[str, Any]]]:
-    dispatched = [
-        {
+    rollbacks: dict[tuple[str, str], list[dict[str, Any]]] | None = None,
+) -> tuple[bool, list[dict[str, Any]], set[int]]:
+    dispatched: list[dict[str, Any]] = []
+    rolled_back_ids: set[int] = set()
+    for (t_agent, t_convo), prompt, pf, recs in kicks:
+        try:
+            d_res = dispatch_fn(repo_root, t_agent, t_convo, prompt, pf, recs)
+        except Exception as exc:
+            d_res = {"ok": False, "error": str(exc)}
+        entry = {
             "agent": t_agent,
             "convo_id": t_convo,
             "issue_ids": [r.id for r in recs],
-            **dispatch_fn(repo_root, t_agent, t_convo, prompt, pf, recs),
+            **d_res,
         }
-        for (t_agent, t_convo), prompt, pf, recs in kicks
-    ]
-    return len(aborted) == 0 and all(d.get("ok", False) for d in dispatched), dispatched
+        if not d_res.get("ok", False) and rollbacks:
+            snaps = rollbacks.get((t_agent, t_convo)) or []
+            if _rollback_snaps(repo_root, snaps):
+                entry["rolled_back"] = True
+                rolled_back_ids.update(s["id"] for s in snaps)
+        dispatched.append(entry)
+    return len(aborted) == 0 and all(d.get("ok", False) for d in dispatched), dispatched, rolled_back_ids
 
 
 # ── Public issue lifecycle APIs ──────────────────────────────────────────────
@@ -947,6 +1254,7 @@ def stage_issues(
 ) -> dict[str, Any]:
     """Pre-flight check, move issues/ -> staged/, and kick per (agent, convo_id) serially."""
     kicks: list[tuple[tuple[str, str], str, dict[str, Any], list[IssueRecord]]] = []
+    rollbacks: dict[tuple[str, str], list[dict[str, Any]]] = {}
     aborted: list[dict[str, Any]] = []
     staged_records: list[IssueRecord] = []
 
@@ -967,15 +1275,22 @@ def stage_issues(
             if pf is None:
                 continue
             moved_for_group: list[tuple[IssueRecord, bool]] = []
+            group_snaps: list[dict[str, Any]] = []
+            sk = session_key(t_agent, t_convo)
             for rec, reassigned in group_items:
+                snap = _capture_issue_snap(repo_root, st, rec, sk)
                 new_rec, needs_ctx = _stage_record(repo_root, rec, t_agent, t_convo, reassigned)
                 _mark_kicked(st, rec.id, t_agent, t_convo, comments=str(new_rec.data.get("staging_comments", "")))
+                _finalize_snap(snap, new_rec.path)
+                group_snaps.append(snap)
                 staged_records.append(new_rec)
                 moved_for_group.append((new_rec, needs_ctx))
+            rollbacks[(t_agent, t_convo)] = group_snaps
             kicks.append(((t_agent, t_convo), _build_stage_prompt(moved_for_group), pf, [r for r, _ in moved_for_group]))
 
-    ok, dispatched = _run_kicks(repo_root, kicks, aborted, dispatch_fn)
-    return {"ok": ok, "staged": [r.summary_dict() for r in staged_records], "dispatched": dispatched, "aborted": aborted}
+    ok, dispatched, rb_ids = _run_kicks(repo_root, kicks, aborted, dispatch_fn, rollbacks=rollbacks)
+    kept_staged = [r.summary_dict() for r in staged_records if r.id not in rb_ids]
+    return {"ok": ok, "staged": kept_staged, "dispatched": dispatched, "aborted": aborted}
 
 
 def process_issues(
@@ -987,6 +1302,7 @@ def process_issues(
 ) -> dict[str, Any]:
     """Kick staged/ issues whose staging_comments changed; flag fixed:true without moving."""
     kicks: list[tuple[tuple[str, str], str, dict[str, Any], list[IssueRecord]]] = []
+    rollbacks: dict[tuple[str, str], list[dict[str, Any]]] = {}
     flagged_fixed: list[int] = []
     skipped_unchanged: list[int] = []
     aborted: list[dict[str, Any]] = []
@@ -1022,18 +1338,24 @@ def process_issues(
             pf = _preflight_group(repo_root, t_agent, t_convo, [r.id for r in group_recs], st, preflight_fn, aborted)
             if pf is None:
                 continue
+            group_snaps: list[dict[str, Any]] = []
+            sk = session_key(t_agent, t_convo)
             for rec in group_recs:
+                snap = _capture_issue_snap(repo_root, st, rec, sk)
                 cmt = str(rec.data.get("staging_comments", ""))
                 _mark_kicked(st, rec.id, t_agent, t_convo, comments=cmt)
                 if cmt.strip():
                     append_history(repo_root, rec.id, "user", cmt.strip(), role="user")
+                _finalize_snap(snap, rec.path)
+                group_snaps.append(snap)
                 processed_ids.append(rec.id)
+            rollbacks[(t_agent, t_convo)] = group_snaps
             kicks.append(((t_agent, t_convo), _build_process_prompt(group_recs), pf, group_recs))
 
-    ok, dispatched = _run_kicks(repo_root, kicks, aborted, dispatch_fn)
+    ok, dispatched, rb_ids = _run_kicks(repo_root, kicks, aborted, dispatch_fn, rollbacks=rollbacks)
     return {
         "ok": ok,
-        "processed": processed_ids,
+        "processed": [i for i in processed_ids if i not in rb_ids],
         "skipped_unchanged": skipped_unchanged,
         "flagged_fixed": flagged_fixed,
         "dispatched": dispatched,
@@ -1071,14 +1393,17 @@ def drop_issues(repo_root: Path, issue_ids: list[int]) -> dict[str, Any]:
     """Delete issue YAML(s) from disk and reconcile `.state.json`."""
     if not issue_ids:
         raise MunchkinError("Specify one or more issue IDs to drop.")
+    norm_ids = list(dict.fromkeys(_parse_int_id(x) for x in issue_ids))
     dropped: list[dict[str, Any]] = []
     with _locked_state(repo_root) as st:
         by_id = {iid: (iid, bkt, ag, cid, yp) for iid, bkt, ag, cid, yp in _scan_issue_index(repo_root)}
-        for iid in dict.fromkeys(int(x) for x in issue_ids):
+        targets: list[IssueRecord] = []
+        for iid in norm_ids:
             hit = by_id.pop(iid, None)
             if hit is None:
                 raise MunchkinError(f"Issue #{iid} not found.")
-            rec = IssueRecord(id=hit[0], bucket=hit[1], agent=hit[2], convo_id=hit[3], path=hit[4], data={})
+            targets.append(IssueRecord(id=hit[0], bucket=hit[1], agent=hit[2], convo_id=hit[3], path=hit[4], data={}))
+        for rec in targets:
             dropped.append(_unlink_issue(repo_root, rec))
         _reconcile_state_dict(repo_root, st)
     return {"ok": True, "dropped": dropped}
@@ -1091,21 +1416,33 @@ def apply_batch(
     dispatch_fn: Callable[[Path, str, str, str, dict[str, Any], list[IssueRecord]], dict[str, Any]],
 ) -> dict[str, Any]:
     """Atomically apply drop/approve/stage/restage/comment batch and kick per target convo."""
-    raw_drop = [int(x) for x in (batch.get("drop") or [])]
+    raw_drop = list(dict.fromkeys(_parse_int_id(x) for x in (batch.get("drop") or [])))
     drop_set = set(raw_drop)
-    raw_approve = [int(x) for x in (batch.get("approve") or []) if int(x) not in drop_set]
+    raw_approve = [x for x in dict.fromkeys(_parse_int_id(v) for v in (batch.get("approve") or [])) if x not in drop_set]
     approve_set = set(raw_approve)
 
     def _norm(key: str, excluded: set[int]) -> list[tuple[int, str]]:
-        return [
-            (int(e["id"]), str(e.get("comment") or ""))
-            for e in (batch.get(key) or [])
-            if isinstance(e, dict) and "id" in e and int(e["id"]) not in excluded
-        ]
+        seen_ids: set[int] = set()
+        out: list[tuple[int, str]] = []
+        for e in (batch.get(key) or []):
+            if not isinstance(e, dict) or "id" not in e:
+                continue
+            iid = _parse_int_id(e["id"])
+            if iid in excluded or iid in seen_ids:
+                continue
+            seen_ids.add(iid)
+            out.append((iid, str(e.get("comment") or "")))
+        return out
 
     stage_reqs = _norm("stage", drop_set)
     restage_reqs = _norm("restage", drop_set)
     comment_reqs = _norm("comment", drop_set | approve_set)
+
+    stage_ids = {i for i, _ in stage_reqs}
+    restage_ids = {i for i, _ in restage_reqs}
+    conflicts = (approve_set & restage_ids) | (approve_set & stage_ids) | (stage_ids & restage_ids)
+    if conflicts:
+        raise MunchkinError(f"Conflicting batch actions requested for issue(s): {sorted(conflicts)}.")
 
     dropped: list[dict[str, Any]] = []
     approved: list[dict[str, Any]] = []
@@ -1114,6 +1451,7 @@ def apply_batch(
     commented: list[dict[str, Any]] = []
     aborted: list[dict[str, Any]] = []
     kicks: list[tuple[tuple[str, str], str, dict[str, Any], list[IssueRecord]]] = []
+    rollbacks: dict[tuple[str, str], list[dict[str, Any]]] = {}
 
     with _locked_state(repo_root) as st:
         by_id = {r.id: r for r in scan_issues(repo_root)}
@@ -1154,8 +1492,11 @@ def apply_batch(
                 continue
             prompt_actions: list[dict[str, Any]] = []
             recs_for_group: list[IssueRecord] = []
+            group_snaps: list[dict[str, Any]] = []
+            sk = session_key(t_agent, t_convo)
             for it in items:
                 kind, rec, cmt = it["kind"], it["rec"], it["comment"]
+                snap = _capture_issue_snap(repo_root, st, rec, sk)
                 if kind == "stage":
                     new_rec, needs_ctx = _stage_record(repo_root, rec, t_agent, t_convo, it["reassigned"], cmt)
                     staged.append(new_rec.summary_dict())
@@ -1174,17 +1515,20 @@ def apply_batch(
                 _mark_kicked(st, rec.id, t_agent, t_convo, comments=str(new_rec.data.get("staging_comments", "")))
                 if cmt.strip():
                     append_history(repo_root, rec.id, "user", cmt.strip(), role="user")
+                _finalize_snap(snap, new_rec.path)
+                group_snaps.append(snap)
                 recs_for_group.append(new_rec)
+            rollbacks[(t_agent, t_convo)] = group_snaps
             kicks.append(((t_agent, t_convo), _build_batch_prompt(prompt_actions), pf, recs_for_group))
 
-    ok, dispatched = _run_kicks(repo_root, kicks, aborted, dispatch_fn)
+    ok, dispatched, rb_ids = _run_kicks(repo_root, kicks, aborted, dispatch_fn, rollbacks=rollbacks)
     return {
         "ok": ok,
         "dropped": dropped,
         "approved": approved,
-        "staged": staged,
-        "restaged": restaged,
-        "commented": commented,
+        "staged": [x for x in staged if x["id"] not in rb_ids],
+        "restaged": [x for x in restaged if x["id"] not in rb_ids],
+        "commented": [x for x in commented if x["id"] not in rb_ids],
         "dispatched": dispatched,
         "aborted": aborted,
     }
@@ -1197,11 +1541,13 @@ def transfer_issue(
     target_convo_id: str,
 ) -> dict[str, Any]:
     """Reassign an issue to a new (agent, convo_id), preserving bucket and history."""
+    clean_agent = _validate_id_segment(target_agent, "target_agent")
+    clean_convo_arg = _validate_id_segment(target_convo_id, "target_convo_id")
     with _locked_state(repo_root) as st:
         _reconcile_state_dict(repo_root, st)
-        target_convo_id = resolve_convo_id(repo_root, target_agent, target_convo_id, allow_new=True, state=st)
-        rec = get_issue(repo_root, issue_id)
-        if rec.agent == target_agent and rec.convo_id == target_convo_id:
+        resolved_convo = resolve_convo_id(repo_root, clean_agent, clean_convo_arg, allow_new=True, state=st)
+        rec = get_issue(repo_root, _parse_int_id(issue_id))
+        if rec.agent == clean_agent and rec.convo_id == resolved_convo:
             return {"ok": True, "transferred": rec.summary_dict(), "unchanged": True}
 
         data = dict(rec.data)
@@ -1209,8 +1555,9 @@ def transfer_issue(
         history.append({"agent": rec.agent, "convo_id": rec.convo_id})
         data["ownership_history"] = history
         data.pop("assignee", None)
-        updated = _write_record(repo_root, rec, data, agent=target_agent, convo_id=target_convo_id)
+        updated = _write_record(repo_root, rec, data, agent=clean_agent, convo_id=resolved_convo)
         st.get("pending_updates", {}).pop(str(rec.id), None)
+        st.get("pending_replies", {}).pop(str(rec.id), None)
         st.get("stop_retries", {}).pop(session_key(rec.agent, rec.convo_id), None)
         return {"ok": True, "transferred": updated.summary_dict()}
 
@@ -1224,9 +1571,11 @@ def _apply_staging_update(
 ) -> IssueRecord:
     if rec.bucket != "staged":
         raise MunchkinError(f"Issue #{rec.id} is in '{rec.bucket}/'; only staged issues can update staging.")
+    if files_touched is not None and not isinstance(files_touched, list):
+        raise MunchkinError("files_touched must be a list of repo-relative paths.")
     data = dict(rec.data)
     data["staging"] = staging
-    explicit_files = sorted({f for f in files_touched if f}) if files_touched else []
+    explicit_files = sorted({str(f) for f in files_touched if str(f).strip()}) if files_touched else []
     if explicit_files:
         data["files_touched"] = explicit_files
     updated = _write_record(repo_root, rec, data)
@@ -1249,8 +1598,11 @@ def update_staging(
     files_touched: list[str] | None = None,
 ) -> IssueRecord:
     """Update `staging` (and replace `files_touched` when provided) on a staged issue, clearing pending update."""
+    iid = _parse_int_id(issue_id)
+    if files_touched is not None and not isinstance(files_touched, list):
+        raise MunchkinError("files_touched must be a list of repo-relative paths.")
     with _locked_state(repo_root) as st:
-        return _apply_staging_update(repo_root, st, get_issue(repo_root, issue_id), staging, files_touched)
+        return _apply_staging_update(repo_root, st, get_issue(repo_root, iid), staging, files_touched)
 
 
 def update_staging_batch(
@@ -1262,17 +1614,24 @@ def update_staging_batch(
         raise MunchkinError("updates list must not be empty.")
     with _locked_state(repo_root) as st:
         by_id = {r.id: r for r in scan_issues(repo_root)}
+        seen_ids: set[int] = set()
         targets: list[tuple[IssueRecord, str, list[str] | None]] = []
         for entry in updates:
             if not isinstance(entry, dict) or "issue_id" not in entry or "staging" not in entry:
                 raise MunchkinError("Each update entry requires 'issue_id' and 'staging'.")
-            iid = int(entry["issue_id"])
+            iid = _parse_int_id(entry["issue_id"])
+            if iid in seen_ids:
+                raise MunchkinError(f"Duplicate issue_id #{iid} in updates batch.")
+            seen_ids.add(iid)
+            ft = entry.get("files_touched")
+            if ft is not None and not isinstance(ft, list):
+                raise MunchkinError("files_touched must be a list of repo-relative paths.")
             rec = by_id.get(iid)
             if rec is None:
                 raise MunchkinError(f"Issue #{iid} not found.")
             if rec.bucket != "staged":
                 raise MunchkinError(f"Issue #{iid} is in '{rec.bucket}/'; only staged issues can update staging.")
-            targets.append((rec, str(entry["staging"]), entry.get("files_touched")))
+            targets.append((rec, str(entry["staging"]), ft))
         return [_apply_staging_update(repo_root, st, rec, staging, ft) for rec, staging, ft in targets]
 
 
@@ -1355,25 +1714,16 @@ def record_touched_file(repo_root: Path, agent: str, convo_id: str, rel_path: st
 
 # ── History, consults, chat & status summary ─────────────────────────────────
 
-def append_history(
-    repo_root: Path,
-    issue_id: int,
-    speaker: str,
-    text: str,
-    *,
-    role: str = "agent",
-) -> Path:
-    """Append a structured timestamped message block to `.munchkin/consults/<id>.convo.txt`."""
-    del role
+def _append_file_block(path: Path, speaker: str, text: str) -> Path:
+    """Append a structured timestamped block atomically to a log file."""
     clean = str(text or "").strip()
-    cpath = consult_path(repo_root, issue_id)
-    cpath.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
     if not clean:
-        return cpath
+        return path
     ts = time.strftime("%Y-%m-%d %H:%M")
     body_lines = ["  " + ln for ln in clean.splitlines()]
     block = f"[{ts}] {speaker}:\n" + "\n".join(body_lines) + "\n\n"
-    with open(cpath, "a+b") as fh:
+    with open(path, "a+b") as fh:
         fh.seek(0, os.SEEK_END)
         size = fh.tell()
         prefix = b""
@@ -1385,7 +1735,20 @@ def append_history(
         fh.write(prefix + block.encode("utf-8"))
         fh.flush()
         os.fsync(fh.fileno())
-    return cpath
+    return path
+
+
+def append_history(
+    repo_root: Path,
+    issue_id: int,
+    speaker: str,
+    text: str,
+    *,
+    role: str = "agent",
+) -> Path:
+    """Append a structured timestamped message block to `.munchkin/consults/<id>.convo.txt`."""
+    del role
+    return _append_file_block(consult_path(repo_root, issue_id), speaker, text)
 
 
 def read_history(repo_root: Path, issue_id: int) -> list[dict[str, str]]:
@@ -1440,31 +1803,76 @@ def ask_agent(
     dispatch_fn: Callable[[Path, str, str, str, dict[str, Any], list[IssueRecord]], dict[str, Any]],
 ) -> dict[str, Any]:
     """Record an async question in consults/<id>.convo.txt and dispatch to target."""
-    rec = get_issue(repo_root, issue_id)
+    iid = _parse_int_id(issue_id)
+    clean_q = str(question or "").strip()
+    if not clean_q:
+        raise MunchkinError("Consult question must not be empty.")
+    c_agent = _validate_id_segment(caller_agent, "caller_agent")
+    c_convo = _validate_id_segment(caller_convo_id, "caller_convo_id")
+    t_agent = _validate_id_segment(target_agent, "target_agent")
+    t_convo_raw = _validate_id_segment(target_convo_id, "target_convo_id")
+    caller_sk = session_key(c_agent, c_convo)
+
     with _locked_state(repo_root) as st:
+        rec = get_issue(repo_root, iid)
+        t_convo = resolve_convo_id(repo_root, t_agent, t_convo_raw, allow_new=True, state=st)
         consults = st.setdefault("consults", {"open_awaits": {}, "inbox": {}, "rounds": {}})
         rounds = consults.setdefault("rounds", {})
-        cur_round = int(rounds.get(str(issue_id), 0)) + 1
+        had_round = str(iid) in rounds
+        prev_round = rounds.get(str(iid))
+        cur_round = int(prev_round or 0) + 1
         if cur_round > MAX_CONSULT_ROUNDS:
-            raise MunchkinError(f"Consult round cap ({MAX_CONSULT_ROUNDS}) reached for issue #{issue_id}.")
-        pf = preflight_fn(repo_root, target_agent, target_convo_id, st)
+            raise MunchkinError(f"Consult round cap ({MAX_CONSULT_ROUNDS}) reached for issue #{iid}.")
+        pf = preflight_fn(repo_root, t_agent, t_convo, st)
         if not pf.get("ok"):
             raise MunchkinError(pf.get("error", "Target agent unreachable for consultation."))
 
-        rounds[str(issue_id)] = cur_round
-        cpath = append_history(repo_root, issue_id, f"{caller_agent} ({caller_convo_id})", question, role="agent")
-        awaits = consults.setdefault("open_awaits", {}).setdefault(session_key(caller_agent, caller_convo_id), [])
-        if str(issue_id) not in awaits:
-            awaits.append(str(issue_id))
+        cpath = consult_path(repo_root, iid)
+        c_existed = cpath.is_file()
+        c_prev_size = cpath.stat().st_size if c_existed else 0
+        append_history(repo_root, iid, f"{c_agent} ({c_convo})", clean_q, role="agent")
+        c_expected_size = cpath.stat().st_size if cpath.is_file() else 0
+
+        rounds[str(iid)] = cur_round
+        awaits = consults.setdefault("open_awaits", {}).setdefault(caller_sk, [])
+        added_await = str(iid) not in awaits
+        if added_await:
+            awaits.append(str(iid))
 
     prompt = (
-        f"Munchkin consult for Issue #{issue_id} ({rec.data.get('title', '')}) "
-        f"from {caller_agent}/{caller_convo_id}:\n\n{question.strip()}\n\n"
-        f"Transcript: {cpath}\nWhen ready, call munchkin_reply_consult(issue_id={issue_id}, "
-        f"reply_to_agent='{caller_agent}', reply_to_convo_id='{caller_convo_id}', answer=...)."
+        f"Munchkin consult for Issue #{iid} ({rec.data.get('title', '')}) "
+        f"from {c_agent}/{c_convo}:\n\n{clean_q}\n\n"
+        f"Transcript: {cpath}\nWhen ready, call munchkin_reply_consult(issue_id={iid}, "
+        f"reply_to_agent='{c_agent}', reply_to_convo_id='{c_convo}', answer=...)."
     )
-    res = dispatch_fn(repo_root, target_agent, target_convo_id, prompt, pf, [rec])
-    return {"ok": bool(res.get("ok")), "issue_id": issue_id, "round": cur_round, "consult_file": str(cpath), "dispatch": res}
+    try:
+        res = dispatch_fn(repo_root, t_agent, t_convo, prompt, pf, [rec])
+    except Exception as exc:
+        res = {"ok": False, "error": str(exc)}
+
+    if not res.get("ok"):
+        with _locked_state(repo_root) as st:
+            cs = st.setdefault("consults", {"open_awaits": {}, "inbox": {}, "rounds": {}})
+            rnds = cs.setdefault("rounds", {})
+            if had_round:
+                rnds[str(iid)] = prev_round
+            else:
+                rnds.pop(str(iid), None)
+            if added_await:
+                oa = cs.setdefault("open_awaits", {})
+                if caller_sk in oa and isinstance(oa[caller_sk], list):
+                    kept = [x for x in oa[caller_sk] if x != str(iid)]
+                    if kept:
+                        oa[caller_sk] = kept
+                    else:
+                        del oa[caller_sk]
+            if cpath.is_file() and cpath.stat().st_size == c_expected_size:
+                if c_existed:
+                    with cpath.open("rb+") as fh:
+                        fh.truncate(c_prev_size)
+                else:
+                    cpath.unlink(missing_ok=True)
+    return {"ok": bool(res.get("ok")), "issue_id": iid, "round": cur_round, "consult_file": str(cpath), "dispatch": res}
 
 
 def reply_consult(
@@ -1478,17 +1886,26 @@ def reply_consult(
     preflight_fn: Callable[[Path, str, str, dict[str, Any]], dict[str, Any]],
     dispatch_fn: Callable[[Path, str, str, str, dict[str, Any], list[IssueRecord]], dict[str, Any]],
 ) -> dict[str, Any]:
-    """Append consult reply and kick caller (or queue into inbox if caller is busy)."""
-    rec = get_issue(repo_root, issue_id)
-    caller_sk = session_key(reply_to_agent, reply_to_convo_id)
+    """Append consult reply and kick caller (or queue into inbox if caller is busy or dispatch fails)."""
+    iid = _parse_int_id(issue_id)
+    clean_ans = str(answer or "").strip()
+    if not clean_ans:
+        raise MunchkinError("Consult answer must not be empty.")
+    r_agent = _validate_id_segment(responder_agent, "responder_agent")
+    r_convo = _validate_id_segment(responder_convo_id, "responder_convo_id")
+    to_agent = _validate_id_segment(reply_to_agent, "reply_to_agent")
+    to_convo_raw = _validate_id_segment(reply_to_convo_id, "reply_to_convo_id")
     pf: dict[str, Any] = {}
 
     with _locked_state(repo_root) as st:
-        cpath = append_history(repo_root, issue_id, f"{responder_agent} ({responder_convo_id})", answer, role="agent")
+        rec = get_issue(repo_root, iid)
+        to_convo = resolve_convo_id(repo_root, to_agent, to_convo_raw, allow_new=True, state=st)
+        caller_sk = session_key(to_agent, to_convo)
+        cpath = append_history(repo_root, iid, f"{r_agent} ({r_convo})", clean_ans, role="agent")
         consults = st.setdefault("consults", {"open_awaits": {}, "inbox": {}, "rounds": {}})
         open_awaits = consults.setdefault("open_awaits", {})
         if caller_sk in open_awaits:
-            kept = [i for i in open_awaits[caller_sk] if i != str(issue_id)]
+            kept = [i for i in open_awaits[caller_sk] if i != str(iid)]
             if kept:
                 open_awaits[caller_sk] = kept
             else:
@@ -1497,25 +1914,33 @@ def reply_consult(
         run_state = st.get("sessions", {}).get(caller_sk, {}).get("run_state", "idle")
         should_queue = run_state == "running"
         if not should_queue:
-            pf = preflight_fn(repo_root, reply_to_agent, reply_to_convo_id, st)
+            pf = preflight_fn(repo_root, to_agent, to_convo, st)
             should_queue = not pf.get("ok")
 
+        inbox_payload = {
+            "issue_id": iid,
+            "from_agent": r_agent,
+            "from_convo_id": r_convo,
+            "answer": clean_ans,
+            "consult_file": str(cpath),
+        }
         if should_queue:
-            consults.setdefault("inbox", {}).setdefault(caller_sk, []).append({
-                "issue_id": issue_id,
-                "from_agent": responder_agent,
-                "from_convo_id": responder_convo_id,
-                "answer": answer,
-                "consult_file": str(cpath),
-            })
-            return {"ok": True, "queued": True, "issue_id": issue_id, "consult_file": str(cpath)}
+            consults.setdefault("inbox", {}).setdefault(caller_sk, []).append(inbox_payload)
+            return {"ok": True, "queued": True, "issue_id": iid, "consult_file": str(cpath)}
 
     prompt = (
-        f"Munchkin consult reply for Issue #{issue_id} ({rec.data.get('title', '')}) "
-        f"from {responder_agent}/{responder_convo_id}:\n\n{answer.strip()}"
+        f"Munchkin consult reply for Issue #{iid} ({rec.data.get('title', '')}) "
+        f"from {r_agent}/{r_convo}:\n\n{clean_ans}"
     )
-    res = dispatch_fn(repo_root, reply_to_agent, reply_to_convo_id, prompt, pf, [rec])
-    return {"ok": bool(res.get("ok")), "queued": False, "issue_id": issue_id, "consult_file": str(cpath), "dispatch": res}
+    try:
+        res = dispatch_fn(repo_root, to_agent, to_convo, prompt, pf, [rec])
+    except Exception as exc:
+        res = {"ok": False, "error": str(exc)}
+    if not res.get("ok"):
+        with _locked_state(repo_root) as st:
+            st.setdefault("consults", {}).setdefault("inbox", {}).setdefault(caller_sk, []).append(inbox_payload)
+        return {"ok": True, "queued": True, "issue_id": iid, "consult_file": str(cpath), "dispatch": res}
+    return {"ok": True, "queued": False, "issue_id": iid, "consult_file": str(cpath), "dispatch": res}
 
 
 def drain_inbox(repo_root: Path, agent: str, convo_id: str) -> list[dict[str, Any]]:
@@ -1530,12 +1955,14 @@ def drain_inbox(repo_root: Path, agent: str, convo_id: str) -> list[dict[str, An
 def status_summary(repo_root: Path, *, full: bool = False) -> dict[str, Any]:
     if not is_initialized(repo_root):
         return {"ok": True, "initialized": False}
-    st = read_state(repo_root)
-    records = scan_issues(repo_root)
-    if _reconcile_state_dict(repo_root, dict(st), records=records):
-        with _locked_state(repo_root) as locked_st:
-            _reconcile_state_dict(repo_root, locked_st, records=records)
-            st = dict(locked_st)
+    with _locked_state(repo_root) as locked_st:
+        records = scan_issues(repo_root)
+        _reconcile_state_dict(repo_root, locked_st, records=records)
+        st = dict(locked_st)
+        paused_sessions = list(locked_st.get("paused_sessions", []))
+        sessions_raw = [dict(s) for s in locked_st.get("sessions", {}).values() if isinstance(s, dict)]
+        pending_updates = dict(locked_st.get("pending_updates", {}))
+        pending_replies = dict(locked_st.get("pending_replies", {}))
 
     counts = {b: 0 for b in BUCKETS}
     for rec in records:
@@ -1545,19 +1972,19 @@ def status_summary(repo_root: Path, *, full: bool = False) -> dict[str, Any]:
         for r in records
     ]
     sessions = sorted(
-        st.get("sessions", {}).values(),
+        sessions_raw,
         key=lambda s: (-float(s.get("updated_at", 0.0) or 0.0), str(s.get("agent", "")), str(s.get("convo_id", ""))),
     )
     return {
         "ok": True,
         "initialized": True,
         "paused": bool(st.get("paused", False)),
-        "paused_sessions": list(st.get("paused_sessions", [])),
+        "paused_sessions": paused_sessions,
         "next_issue_id": int(st.get("next_issue_id", 0)),
         "counts": counts,
         "sessions": sessions,
-        "pending_updates": st.get("pending_updates", {}),
-        "pending_replies": st.get("pending_replies", {}),
+        "pending_updates": pending_updates,
+        "pending_replies": pending_replies,
         "issues": issues_out,
     }
 
@@ -1570,28 +1997,29 @@ def chat_issue(
     dispatch_fn: Callable[[Path, str, str, str, dict[str, Any], list[IssueRecord]], dict[str, Any]],
 ) -> dict[str, Any]:
     """Append a user message to an issue's convo history, set pending_replies, and kick the owning agent."""
+    iid = _parse_int_id(issue_id)
     clean_msg = str(message or "").strip()
     if not clean_msg:
         raise MunchkinError("Message must not be empty.")
 
     with _locked_state(repo_root) as st:
         _reconcile_state_dict(repo_root, st)
-        rec = get_issue(repo_root, issue_id)
+        rec = get_issue(repo_root, iid)
         pf = preflight_fn(repo_root, rec.agent, rec.convo_id, st)
         if not pf.get("ok"):
             return {
                 "ok": False,
                 "rolled_back": True,
-                "issue_id": issue_id,
+                "issue_id": iid,
                 "agent": rec.agent,
                 "convo_id": rec.convo_id,
                 "error": pf.get("error", "Preflight failed"),
             }
-        cpath = consult_path(repo_root, issue_id)
+        cpath = consult_path(repo_root, iid)
         cpath_existed = cpath.is_file()
         prev_size = cpath.stat().st_size if cpath_existed else 0
         had_pending = str(rec.id) in (st.get("pending_replies") or {})
-        append_history(repo_root, issue_id, "user", clean_msg, role="user")
+        append_history(repo_root, iid, "user", clean_msg, role="user")
         expected_size = cpath.stat().st_size if cpath.is_file() else 0
         st.setdefault("pending_replies", {})[str(rec.id)] = True
         st.setdefault("stop_retries", {}).pop(session_key(rec.agent, rec.convo_id), None)
@@ -1602,7 +2030,10 @@ def chat_issue(
         f"Reply to the user and log your concise reply to this issue's history via "
         f"munchkin_log_reply(issue_id={rec.id}, message=...)."
     )
-    res = dispatch_fn(repo_root, rec.agent, rec.convo_id, prompt, pf, [rec])
+    try:
+        res = dispatch_fn(repo_root, rec.agent, rec.convo_id, prompt, pf, [rec])
+    except Exception as exc:
+        res = {"ok": False, "error": str(exc)}
     rolled_back = False
     if not res.get("ok"):
         with _locked_state(repo_root) as st:
@@ -1612,16 +2043,16 @@ def chat_issue(
                         fh.truncate(prev_size)
                 else:
                     cpath.unlink(missing_ok=True)
-                if not had_pending:
-                    st.get("pending_replies", {}).pop(str(rec.id), None)
                 rolled_back = True
+            if not had_pending:
+                st.get("pending_replies", {}).pop(str(rec.id), None)
     return {
         "ok": bool(res.get("ok")),
         "rolled_back": rolled_back,
-        "issue_id": issue_id,
+        "issue_id": iid,
         "agent": rec.agent,
         "convo_id": rec.convo_id,
-        "history": read_history(repo_root, issue_id),
+        "history": read_history(repo_root, iid),
         **res,
     }
 
@@ -1635,21 +2066,22 @@ def log_reply(
     user_message: str | None = None,
 ) -> dict[str, Any]:
     """Append an agent reply (and optional terminal user_message) to `.munchkin/consults/<id>.convo.txt`."""
+    iid = _parse_int_id(issue_id)
     clean_msg = str(message or "").strip()
     if not clean_msg:
         raise MunchkinError("Reply message must not be empty.")
     with _locked_state(repo_root) as st:
-        get_issue(repo_root, issue_id)
+        get_issue(repo_root, iid)
         if user_message and str(user_message).strip():
-            append_history(repo_root, issue_id, "user", str(user_message).strip(), role="user")
-        append_history(repo_root, issue_id, f"{agent} ({convo_id[:8]})", clean_msg, role="agent")
-        st.get("pending_replies", {}).pop(str(issue_id), None)
+            append_history(repo_root, iid, "user", str(user_message).strip(), role="user")
+        append_history(repo_root, iid, f"{agent} ({convo_id[:8]})", clean_msg, role="agent")
+        st.get("pending_replies", {}).pop(str(iid), None)
         st.get("stop_retries", {}).pop(session_key(agent, convo_id), None)
     return {
         "ok": True,
-        "issue_id": issue_id,
-        "history_file": str(consult_path(repo_root, issue_id)),
-        "history": read_history(repo_root, issue_id),
+        "issue_id": iid,
+        "history_file": str(consult_path(repo_root, iid)),
+        "history": read_history(repo_root, iid),
     }
 
 
@@ -1665,13 +2097,18 @@ def kick_message(
     clean_msg = str(message or "").strip()
     if not clean_msg:
         raise MunchkinError("Issue description must not be empty.")
+    clean_agent = _validate_id_segment(agent, "agent")
     with _locked_state(repo_root) as st:
         _reconcile_state_dict(repo_root, st)
-        resolved_convo = resolve_convo_id(repo_root, agent, convo_id, allow_new=False, state=st)
-        pf = preflight_fn(repo_root, agent, resolved_convo, st)
+        resolved_convo = resolve_convo_id(repo_root, clean_agent, convo_id, allow_new=False, state=st)
+        pf = preflight_fn(repo_root, clean_agent, resolved_convo, st)
         if not pf.get("ok"):
-            return {"ok": False, "agent": agent, "convo_id": resolved_convo, "error": pf.get("error", "Preflight failed")}
-        st.setdefault("pending_issue_prompts", {})[session_key(agent, resolved_convo)] = clean_msg
+            return {"ok": False, "agent": clean_agent, "convo_id": resolved_convo, "error": pf.get("error", "Preflight failed")}
+        p_map = st.setdefault("pending_issue_prompts", {})
+        sk = session_key(clean_agent, resolved_convo)
+        had_prev = sk in p_map
+        prev_prompt = p_map.get(sk)
+        p_map[sk] = clean_msg
 
     prompt = (
         f"Munchkin new issue request from user:\n\n{clean_msg}\n\n"
@@ -1679,5 +2116,1308 @@ def kick_message(
         "(with a clear title, issue_summary, proposed_fix, and user_message set to the user's request above). "
         "Do not edit project files until the user stages the issue."
     )
-    res = dispatch_fn(repo_root, agent, resolved_convo, prompt, pf, [])
-    return {"ok": bool(res.get("ok")), "agent": agent, "convo_id": resolved_convo, **res}
+    try:
+        res = dispatch_fn(repo_root, clean_agent, resolved_convo, prompt, pf, [])
+    except Exception as exc:
+        res = {"ok": False, "error": str(exc)}
+    if not res.get("ok"):
+        with _locked_state(repo_root) as st:
+            pm = st.get("pending_issue_prompts") or {}
+            if pm.get(sk) == clean_msg:
+                if had_prev:
+                    pm[sk] = prev_prompt
+                else:
+                    pm.pop(sk, None)
+    return {"ok": bool(res.get("ok")), "agent": clean_agent, "convo_id": resolved_convo, **res}
+
+
+# ── Intent corpus & adaptive yes/no interrogation ────────────────────────────
+
+_ACTIVE_INTERROGATE_STATUSES = frozenset({"awaiting_agent", "awaiting_user", "closing"})
+
+
+def read_intent_corpus(repo_root: Path) -> dict[str, Any]:
+    """Read `.munchkin/intent.yaml` (returning empty default structure if absent)."""
+    ipath = intent_path(repo_root)
+    if not ipath.is_file():
+        return {"next_intent_id": 1, "entries": []}
+    return loads_intent_yaml(ipath.read_text(encoding="utf-8"))
+
+
+def get_intent_corpus(repo_root: Path) -> dict[str, Any]:
+    """Return active repo intent corpus metadata and entries."""
+    if not is_initialized(repo_root):
+        raise MunchkinError("Munchkin is not initialized in this repo. Run :MunchkinInit first.")
+    corpus = read_intent_corpus(repo_root)
+    return {
+        "ok": True,
+        "intent_file": str(intent_path(repo_root)),
+        "intent_log": str(intent_log_path(repo_root)),
+        "next_intent_id": corpus["next_intent_id"],
+        "entries": corpus["entries"],
+    }
+
+
+def _find_active_interrogation(
+    interrogations: dict[str, Any],
+    *,
+    scope: str | None = None,
+    issue_id: int | None = None,
+    agent: str | None = None,
+    convo_id: str | None = None,
+) -> dict[str, Any] | None:
+    matches: list[dict[str, Any]] = []
+    for s in interrogations.values():
+        if not isinstance(s, dict) or s.get("status") not in _ACTIVE_INTERROGATE_STATUSES:
+            continue
+        if scope is not None and s.get("scope") != scope:
+            continue
+        if issue_id is not None and s.get("issue_id") != int(issue_id):
+            continue
+        if agent is not None and s.get("agent") != agent:
+            continue
+        if convo_id is not None and s.get("convo_id") != convo_id:
+            continue
+        matches.append(s)
+    if not matches:
+        return None
+    matches.sort(key=lambda s: float(s.get("updated_at", 0.0) or 0.0), reverse=True)
+    return dict(matches[0])
+
+
+def get_interrogate_status(
+    repo_root: Path,
+    *,
+    session_id: str | None = None,
+    issue_id: int | None = None,
+    scope: str | None = None,
+) -> dict[str, Any]:
+    """Return current interrogation state, active sessions, and intent entries."""
+    if not is_initialized(repo_root):
+        return {"ok": True, "initialized": False}
+    st = read_state(repo_root)
+    corpus = read_intent_corpus(repo_root)
+    interrogations = st.get("interrogations", {})
+
+    if session_id:
+        sess = interrogations.get(session_id)
+        if not isinstance(sess, dict):
+            raise MunchkinError(f"Unknown interrogation session '{session_id}'.")
+        selected: dict[str, Any] | None = dict(sess)
+    else:
+        eff_scope = "issue" if issue_id is not None else scope
+        selected = _find_active_interrogation(interrogations, scope=eff_scope, issue_id=issue_id)
+
+    active = [
+        dict(s)
+        for s in interrogations.values()
+        if isinstance(s, dict) and s.get("status") in _ACTIVE_INTERROGATE_STATUSES
+    ]
+    active.sort(key=lambda s: float(s.get("updated_at", 0.0) or 0.0), reverse=True)
+    return {
+        "ok": True,
+        "initialized": True,
+        "session": selected,
+        "repo_session": _find_active_interrogation(interrogations, scope="repo"),
+        "active_sessions": active,
+        "intent_entries": corpus["entries"],
+    }
+
+
+def _interrogate_prompt_initial(
+    sid: str,
+    scope: str,
+    issue_rec: IssueRecord | None,
+    intent_entries: list[dict[str, Any]],
+    focus_context: dict[str, Any] | None = None,
+) -> str:
+    n_intents = len(intent_entries)
+    if scope == "issue" and issue_rec is not None:
+        title = str(issue_rec.data.get("title") or "")
+        return (
+            f"Munchkin issue interrogation [{sid}] for Issue #{issue_rec.id} "
+            f"({title}, bucket: {issue_rec.bucket}):\n\n"
+            "Goal: clarify ambiguity on this issue with sharp, adaptive YES/NO questions (1 at a time, "
+            f"hard cap {MAX_INTERROGATE_QUESTIONS} questions; stop early once clear).\n"
+            f"First inspect Issue #{issue_rec.id} via munchkin_get_issue(issue_id={issue_rec.id}) "
+            f"and active repo intent ({n_intents} entries) via munchkin_get_intent().\n"
+            "Protocol:\n"
+            f"1. Call munchkin_interrogate_ask(session_id='{sid}', question='...') with ONE concise yes/no question, "
+            "then END YOUR TURN and wait for the user's answer.\n"
+            f"2. When done (or if asked to finalize), call munchkin_interrogate_finish(session_id='{sid}', "
+            "summary='...', issue_summary='...', proposed_fix='...') to persist the Q&A and tighten the spec."
+        )
+    focus_block = ""
+    if focus_context and focus_context.get("path"):
+        fp = focus_context["path"]
+        sc = focus_context.get("intent_score")
+        sc_str = f"{sc}%" if sc is not None else "unassessed"
+        gaps = focus_context.get("intent_gaps") or []
+        gap_lines = "\n".join(f"  - {g}" for g in gaps[:8])
+        gap_section = f"\nIdentified intent gaps to resolve:\n{gap_lines}\n" if gap_lines else ""
+        focus_block = (
+            f"\nFocused target from :MunchkinAssess: '{fp}' (current intent clarity: {sc_str}).\n"
+            f"Prioritize resolving ambiguity around '{fp}' and recording clarified intent in .munchkin/intent.yaml.\n"
+            f"{gap_section}"
+        )
+    return (
+        f"Munchkin repo-wide interrogation [{sid}] (codebase scope):\n"
+        f"{focus_block}\n"
+        "Goal: clarify architectural & behavioral intent across the repo with sharp, adaptive YES/NO "
+        f"questions (1 at a time, hard cap {MAX_INTERROGATE_QUESTIONS} questions; stop early once clear).\n"
+        f"First read the codebase and existing active intent corpus ({n_intents} entries) via munchkin_get_intent().\n"
+        "If newer code or features made any existing intent entry #k redundant or obsolete, confirm its removal "
+        f"by calling munchkin_interrogate_ask(session_id='{sid}', question='...', obsolete_intent_id=k).\n"
+        "Protocol:\n"
+        f"1. Call munchkin_interrogate_ask(session_id='{sid}', question='...') with ONE concise yes/no question, "
+        "then END YOUR TURN and wait for the user's answer.\n"
+        f"2. When done (or if asked to finalize), call munchkin_interrogate_finish(session_id='{sid}', "
+        "summary='...', add_intents=[...], update_intents=[...], discard_intents=[...]) to update .munchkin/intent.yaml."
+    )
+
+
+def start_interrogation(
+    repo_root: Path,
+    *,
+    issue_id: int | None = None,
+    agent: str | None = None,
+    convo_id: str | None = None,
+    focus_path: str | None = None,
+    preflight_fn: Callable[[Path, str, str, dict[str, Any]], dict[str, Any]],
+    dispatch_fn: Callable[[Path, str, str, str, dict[str, Any], list[IssueRecord]], dict[str, Any]],
+) -> dict[str, Any]:
+    """Start or reattach to an adaptive yes/no interrogation session."""
+    issue_rec: IssueRecord | None = None
+    norm_focus: str | None = None
+    focus_context: dict[str, Any] | None = None
+    if focus_path and issue_id is None:
+        norm_focus, _ = _norm_rel_target(repo_root, focus_path)
+        with suppress(MunchkinError):
+            view = get_assess_view(repo_root, target=norm_focus)
+            focus_context = view.get("target_eval")
+
+    with _locked_state(repo_root) as st:
+        _reconcile_state_dict(repo_root, st)
+        corpus = read_intent_corpus(repo_root)
+        if issue_id is not None:
+            issue_rec = get_issue(repo_root, int(issue_id))
+            scope = "issue"
+            target_agent = issue_rec.agent
+            target_convo = issue_rec.convo_id
+            issue_title = str(issue_rec.data.get("title") or "")
+            eff_iid: int | None = issue_rec.id
+        else:
+            if not agent or not convo_id:
+                raise MunchkinError("Repo-wide interrogation requires agent and convo_id.")
+            scope = "repo"
+            target_agent = str(agent)
+            target_convo = resolve_convo_id(repo_root, target_agent, str(convo_id), allow_new=False, state=st)
+            issue_title = ""
+            eff_iid = None
+
+        interrogations = st.setdefault("interrogations", {})
+        existing = _find_active_interrogation(
+            interrogations,
+            scope=scope,
+            issue_id=eff_iid,
+            agent=target_agent,
+            convo_id=target_convo,
+        )
+        if existing is not None and not norm_focus:
+            return {
+                "ok": True,
+                "reattached": True,
+                "session": existing,
+                "intent_entries": corpus["entries"],
+            }
+
+        pf = preflight_fn(repo_root, target_agent, target_convo, st)
+        if not pf.get("ok"):
+            raise MunchkinError(pf.get("error", "Preflight failed for interrogation target."))
+
+        nid = int(st.get("next_interrogate_id", 1))
+        st["next_interrogate_id"] = nid + 1
+        sid = f"int-{nid}"
+        now = time.time()
+        sess: dict[str, Any] = {
+            "session_id": sid,
+            "scope": scope,
+            "issue_id": eff_iid,
+            "issue_title": issue_title,
+            "focus_path": norm_focus,
+            "agent": target_agent,
+            "convo_id": target_convo,
+            "status": "awaiting_agent",
+            "max_questions": MAX_INTERROGATE_QUESTIONS,
+            "questions": [],
+            "confirmed_discards": [],
+            "summary": "",
+            "result": None,
+            "created_at": now,
+            "updated_at": now,
+        }
+        interrogations[sid] = sess
+        st.setdefault("stop_retries", {}).pop(session_key(target_agent, target_convo), None)
+
+    prompt = _interrogate_prompt_initial(sid, scope, issue_rec, corpus["entries"], focus_context=focus_context)
+    recs = [issue_rec] if issue_rec is not None else []
+    try:
+        res = dispatch_fn(repo_root, target_agent, target_convo, prompt, pf, recs)
+    except Exception as exc:
+        res = {"ok": False, "error": str(exc)}
+    if not res.get("ok"):
+        with _locked_state(repo_root) as st:
+            s_cur = st.get("interrogations", {}).get(sid)
+            if (
+                isinstance(s_cur, dict)
+                and s_cur.get("status") == "awaiting_agent"
+                and not (s_cur.get("questions") or [])
+                and s_cur.get("updated_at") == now
+            ):
+                st.get("interrogations", {}).pop(sid, None)
+        raise MunchkinError(str(res.get("error") or "Failed to dispatch interrogation prompt."))
+
+    latest_sess = read_state(repo_root).get("interrogations", {}).get(sid, sess)
+    return {
+        "ok": True,
+        "reattached": False,
+        "session": latest_sess,
+        "intent_entries": corpus["entries"],
+        **res,
+    }
+
+
+def interrogate_ask(
+    repo_root: Path,
+    *,
+    session_id: str,
+    question: str,
+    obsolete_intent_id: int | None = None,
+    agent: str | None = None,
+    convo_id: str | None = None,
+) -> dict[str, Any]:
+    """MCP handler: agent poses the next yes/no question (hard cap MAX_INTERROGATE_QUESTIONS)."""
+    del agent, convo_id
+    clean_q = str(question or "").strip()
+    if not clean_q:
+        raise MunchkinError("Question must not be empty.")
+    obs_id = _parse_int_id(obsolete_intent_id, "obsolete_intent_id") if obsolete_intent_id is not None else None
+
+    cap_msg: str | None = None
+    with _locked_state(repo_root) as st:
+        sess = st.get("interrogations", {}).get(session_id)
+        if not isinstance(sess, dict):
+            raise MunchkinError(f"Unknown interrogation session '{session_id}'.")
+        status = sess.get("status")
+        if status in {"done", "aborted"}:
+            raise MunchkinError(f"Interrogation '{session_id}' is already {status}.")
+        if status == "closing":
+            raise MunchkinError(
+                f"Interrogation '{session_id}' is closing; do not ask more questions. Call munchkin_interrogate_finish now."
+            )
+        questions = sess.setdefault("questions", [])
+        if status == "awaiting_user":
+            raise MunchkinError(
+                f"Interrogation '{session_id}' is already awaiting user's answer to Q{len(questions)}."
+            )
+        max_q = int(sess.get("max_questions", MAX_INTERROGATE_QUESTIONS))
+        if len(questions) >= max_q:
+            sess["status"] = "closing"
+            sess["updated_at"] = time.time()
+            cap_msg = f"Interrogation '{session_id}' reached the {max_q}-question hard cap. Call munchkin_interrogate_finish now."
+        else:
+            if obs_id is not None:
+                active_ids = {int(e["id"]) for e in read_intent_corpus(repo_root)["entries"]}
+                if obs_id not in active_ids:
+                    raise MunchkinError(f"Intent entry #{obs_id} is not in active .munchkin/intent.yaml.")
+
+            q_idx = len(questions) + 1
+            now = time.time()
+            questions.append({
+                "index": q_idx,
+                "question": clean_q,
+                "obsolete_intent_id": obs_id,
+                "answer": None,
+                "note": "",
+                "asked_at": time.strftime("%Y-%m-%d %H:%M"),
+                "answered_at": None,
+            })
+            sess["status"] = "awaiting_user"
+            sess["updated_at"] = now
+            st.setdefault("stop_retries", {}).pop(session_key(sess["agent"], sess["convo_id"]), None)
+
+    if cap_msg is not None:
+        raise MunchkinError(cap_msg)
+
+    return {
+        "ok": True,
+        "session_id": session_id,
+        "status": "awaiting_user",
+        "q_index": q_idx,
+        "max_questions": max_q,
+        "remaining": max_q - q_idx,
+        "obsolete_intent_id": obs_id,
+        "next_step": "End your turn now and wait for the user's answer.",
+    }
+
+
+def _wrapup_prompt(sess: dict[str, Any], reason: str) -> str:
+    sid = sess["session_id"]
+    if sess.get("scope") == "issue" and sess.get("issue_id") is not None:
+        return (
+            f"{reason}\n\n"
+            f"Do NOT call munchkin_interrogate_ask again. Call munchkin_interrogate_finish(session_id='{sid}', "
+            "summary='...', issue_summary='...', proposed_fix='...') now to log the Q&A and update the issue spec."
+        )
+    return (
+        f"{reason}\n\n"
+        f"Do NOT call munchkin_interrogate_ask again. Call munchkin_interrogate_finish(session_id='{sid}', "
+        "summary='...', add_intents=[...], update_intents=[...], discard_intents=[...]) now to update .munchkin/intent.yaml."
+    )
+
+
+def answer_interrogation(
+    repo_root: Path,
+    *,
+    session_id: str,
+    answer: str,
+    note: str = "",
+    preflight_fn: Callable[[Path, str, str, dict[str, Any]], dict[str, Any]],
+    dispatch_fn: Callable[[Path, str, str, str, dict[str, Any], list[IssueRecord]], dict[str, Any]],
+) -> dict[str, Any]:
+    """Record the user's y/n/note answer and kick the interrogating agent for next step."""
+    ans = str(answer or "").strip().lower()
+    if ans not in {"yes", "no", "note"}:
+        raise MunchkinError("Answer must be 'yes', 'no', or 'note'.")
+    clean_note = str(note or "").strip()
+    if ans == "note" and not clean_note:
+        raise MunchkinError("Clarification note must not be empty.")
+
+    issue_rec: IssueRecord | None = None
+    with _locked_state(repo_root) as st:
+        sess = st.get("interrogations", {}).get(session_id)
+        if not isinstance(sess, dict):
+            raise MunchkinError(f"Unknown interrogation session '{session_id}'.")
+        if sess.get("status") != "awaiting_user":
+            raise MunchkinError(f"Interrogation '{session_id}' is not waiting for a user answer (status={sess.get('status')}).")
+        questions = sess.get("questions") or []
+        if not questions or questions[-1].get("answer") is not None:
+            raise MunchkinError(f"Interrogation '{session_id}' has no pending question.")
+
+        target_agent = str(sess["agent"])
+        target_convo = str(sess["convo_id"])
+        pf = preflight_fn(repo_root, target_agent, target_convo, st)
+        if not pf.get("ok"):
+            raise MunchkinError(pf.get("error", "Preflight failed for interrogation target."))
+
+        if sess.get("scope") == "issue" and sess.get("issue_id") is not None:
+            with suppress(MunchkinError):
+                issue_rec = get_issue(repo_root, int(sess["issue_id"]))
+
+        last_q = questions[-1]
+        prev_q = dict(last_q)
+        prev_discards = list(sess.get("confirmed_discards") or [])
+        prev_status = str(sess["status"])
+        prev_updated = sess.get("updated_at")
+
+        last_q["answer"] = ans
+        last_q["note"] = clean_note
+        last_q["answered_at"] = time.strftime("%Y-%m-%d %H:%M")
+
+        obs_id = last_q.get("obsolete_intent_id")
+        if obs_id is not None and ans == "yes":
+            confirmed = sess.setdefault("confirmed_discards", [])
+            if int(obs_id) not in confirmed:
+                confirmed.append(int(obs_id))
+
+        max_q = int(sess.get("max_questions", MAX_INTERROGATE_QUESTIONS))
+        q_idx = int(last_q.get("index", len(questions)))
+        reached_cap = len(questions) >= max_q
+        sess["status"] = "closing" if reached_cap else "awaiting_agent"
+        sess["updated_at"] = time.time()
+        st.setdefault("stop_retries", {}).pop(session_key(target_agent, target_convo), None)
+        snap_sess = dict(sess)
+
+    ans_label = "YES" if ans == "yes" else ("NO" if ans == "no" else "NOTE")
+    answer_line = f"User answered Q{q_idx}/{max_q}: {ans_label}"
+    if clean_note:
+        answer_line += f" — {clean_note}"
+    if reached_cap:
+        prompt = _wrapup_prompt(
+            snap_sess,
+            f"Munchkin interrogation [{session_id}] — {answer_line}\nQuestion: {prev_q.get('question', '')}\n\n"
+            f"Hard cap of {max_q} questions reached.",
+        )
+    else:
+        rem = max_q - q_idx
+        prompt = (
+            f"Munchkin interrogation [{session_id}] — {answer_line}\nQuestion: {prev_q.get('question', '')}\n\n"
+            f"Remaining question budget: {rem}. "
+            f"If you need further clarification, call munchkin_interrogate_ask(session_id='{session_id}', question='...') "
+            "with ONE sharp yes/no question and end your turn. "
+            f"Otherwise call munchkin_interrogate_finish(session_id='{session_id}', ...) now."
+        )
+
+    recs = [issue_rec] if issue_rec is not None else []
+    snap_status = snap_sess.get("status")
+    snap_updated = snap_sess.get("updated_at")
+    try:
+        res = dispatch_fn(repo_root, target_agent, target_convo, prompt, pf, recs)
+    except Exception as exc:
+        res = {"ok": False, "error": str(exc)}
+    if not res.get("ok"):
+        with _locked_state(repo_root) as st:
+            s_cur = st.get("interrogations", {}).get(session_id)
+            if (
+                isinstance(s_cur, dict)
+                and s_cur.get("questions")
+                and s_cur.get("status") == snap_status
+                and s_cur.get("updated_at") == snap_updated
+            ):
+                s_cur["questions"][-1] = prev_q
+                s_cur["confirmed_discards"] = prev_discards
+                s_cur["status"] = prev_status
+                s_cur["updated_at"] = prev_updated
+        raise MunchkinError(str(res.get("error") or "Failed to dispatch answer to agent."))
+
+    latest_sess = read_state(repo_root).get("interrogations", {}).get(session_id, snap_sess)
+    return {
+        "ok": True,
+        "session": latest_sess,
+        "intent_entries": read_intent_corpus(repo_root)["entries"],
+        **res,
+    }
+
+
+def stop_interrogation(
+    repo_root: Path,
+    *,
+    session_id: str,
+    preflight_fn: Callable[[Path, str, str, dict[str, Any]], dict[str, Any]],
+    dispatch_fn: Callable[[Path, str, str, str, dict[str, Any], list[IssueRecord]], dict[str, Any]],
+    force: bool = False,
+) -> dict[str, Any]:
+    """Stop an active interrogation early; aborts immediately if 0 answered or `force=True`, else kicks wrap-up."""
+    issue_rec: IssueRecord | None = None
+    with _locked_state(repo_root) as st:
+        sess = st.get("interrogations", {}).get(session_id)
+        if not isinstance(sess, dict):
+            raise MunchkinError(f"Unknown interrogation session '{session_id}'.")
+        status = sess.get("status")
+        if status in {"done", "aborted"}:
+            return {"ok": True, "session": dict(sess), "intent_entries": read_intent_corpus(repo_root)["entries"]}
+
+        questions = sess.setdefault("questions", [])
+        popped_unanswered = None
+        if questions and questions[-1].get("answer") is None:
+            popped_unanswered = questions.pop()
+        answered_count = sum(1 for q in questions if q.get("answer") is not None)
+
+        if force or answered_count == 0:
+            sess["status"] = "aborted"
+            sess["summary"] = "Force-stopped by user." if force else "Stopped before any questions were answered."
+            sess["updated_at"] = time.time()
+            st.setdefault("stop_retries", {}).pop(session_key(sess["agent"], sess["convo_id"]), None)
+            return {
+                "ok": True,
+                "aborted": True,
+                "session": dict(sess),
+                "intent_entries": read_intent_corpus(repo_root)["entries"],
+            }
+
+        target_agent = str(sess["agent"])
+        target_convo = str(sess["convo_id"])
+        if status == "closing":
+            return {
+                "ok": True,
+                "closing": True,
+                "session": dict(sess),
+                "intent_entries": read_intent_corpus(repo_root)["entries"],
+            }
+
+        pf = preflight_fn(repo_root, target_agent, target_convo, st)
+        if not pf.get("ok"):
+            if popped_unanswered is not None:
+                questions.append(popped_unanswered)
+            raise MunchkinError(pf.get("error", "Preflight failed for interrogation wrap-up."))
+
+        if sess.get("scope") == "issue" and sess.get("issue_id") is not None:
+            with suppress(MunchkinError):
+                issue_rec = get_issue(repo_root, int(sess["issue_id"]))
+
+        prev_status = str(status)
+        prev_updated = sess.get("updated_at")
+        sess["status"] = "closing"
+        snap_updated = time.time()
+        sess["updated_at"] = snap_updated
+        st.setdefault("stop_retries", {}).pop(session_key(target_agent, target_convo), None)
+        snap_sess = dict(sess)
+
+    prompt = _wrapup_prompt(
+        snap_sess,
+        f"Munchkin interrogation [{session_id}] — User ended the interrogation early after {answered_count} answered question(s).",
+    )
+    recs = [issue_rec] if issue_rec is not None else []
+    try:
+        res = dispatch_fn(repo_root, target_agent, target_convo, prompt, pf, recs)
+    except Exception as exc:
+        res = {"ok": False, "error": str(exc)}
+    if not res.get("ok"):
+        with _locked_state(repo_root) as st:
+            s_cur = st.get("interrogations", {}).get(session_id)
+            if isinstance(s_cur, dict) and s_cur.get("status") == "closing" and s_cur.get("updated_at") == snap_updated:
+                if popped_unanswered is not None:
+                    s_cur.setdefault("questions", []).append(popped_unanswered)
+                s_cur["status"] = prev_status
+                s_cur["updated_at"] = prev_updated
+        raise MunchkinError(str(res.get("error") or "Failed to dispatch wrap-up to agent."))
+
+    latest_sess = read_state(repo_root).get("interrogations", {}).get(session_id, snap_sess)
+    return {
+        "ok": True,
+        "closing": True,
+        "session": latest_sess,
+        "intent_entries": read_intent_corpus(repo_root)["entries"],
+        **res,
+    }
+
+
+def _format_interrogate_log(
+    sess: dict[str, Any],
+    clean_summary: str,
+    added: list[dict[str, Any]],
+    updated: list[dict[str, Any]],
+    discarded: list[dict[str, Any]],
+) -> str:
+    lines = [f"Interrogation [{sess['session_id']}] ({sess['agent']}/{str(sess['convo_id'])[:8]}):"]
+    for q in sess.get("questions") or []:
+        if q.get("answer") is None:
+            continue
+        ans = str(q["answer"]).upper()
+        obs_tag = f" [confirm obsolete intent #{q['obsolete_intent_id']}]" if q.get("obsolete_intent_id") is not None else ""
+        lines.append(f"Q{q['index']}{obs_tag}: {q['question']}")
+        ans_line = f"A{q['index']}: {ans}"
+        if q.get("note"):
+            ans_line += f" — {q['note']}"
+        lines.append(ans_line)
+    lines.append(f"Summary: {clean_summary}")
+    for e in added:
+        lines.append(f"+ Intent #{e['id']} [{e['topic']}]: {e['statement']}")
+    for e in updated:
+        lines.append(f"~ Updated Intent #{e['id']} [{e['topic']}]: {e['statement']}")
+    for d in discarded:
+        reason = f" ({d['reason']})" if d.get("reason") else ""
+        lines.append(f"- Discarded Intent #{d['id']}{reason}")
+    return "\n".join(lines)
+
+
+def interrogate_finish(
+    repo_root: Path,
+    *,
+    session_id: str,
+    summary: str,
+    add_intents: list[dict[str, Any]] | None = None,
+    update_intents: list[dict[str, Any]] | None = None,
+    discard_intents: list[Any] | None = None,
+    issue_summary: str | None = None,
+    proposed_fix: str | None = None,
+    staging: str | None = None,
+    agent: str | None = None,
+    convo_id: str | None = None,
+) -> dict[str, Any]:
+    """MCP handler: persist interrogation results to intent corpus or issue convo+YAML."""
+    del agent, convo_id
+    clean_summary = str(summary or "").strip()
+    if not clean_summary:
+        raise MunchkinError("Summary must not be empty.")
+
+    norm_discards: list[dict[str, Any]] = []
+    for item in discard_intents or []:
+        if isinstance(item, dict):
+            if "id" not in item:
+                raise MunchkinError("Each discard_intents entry must include 'id'.")
+            norm_discards.append({"id": int(item["id"]), "reason": str(item.get("reason") or "").strip()})
+        else:
+            norm_discards.append({"id": int(item), "reason": ""})
+
+    norm_updates: list[dict[str, Any]] = []
+    for item in update_intents or []:
+        if not isinstance(item, dict) or "id" not in item or not str(item.get("statement") or "").strip():
+            raise MunchkinError("Each update_intents entry must include 'id' and non-empty 'statement'.")
+        norm_updates.append({
+            "id": int(item["id"]),
+            "topic": str(item.get("topic") or "").strip(),
+            "statement": str(item["statement"]).strip(),
+        })
+
+    norm_adds: list[dict[str, Any]] = []
+    for item in add_intents or []:
+        if not isinstance(item, dict) or not str(item.get("statement") or "").strip():
+            raise MunchkinError("Each add_intents entry must include non-empty 'statement'.")
+        norm_adds.append({
+            "topic": str(item.get("topic") or "general").strip() or "general",
+            "statement": str(item["statement"]).strip(),
+        })
+
+    added_out: list[dict[str, Any]] = []
+    updated_out: list[dict[str, Any]] = []
+    discarded_out: list[dict[str, Any]] = []
+    updated_issue: dict[str, Any] | None = None
+
+    with _locked_state(repo_root) as st:
+        sess = st.get("interrogations", {}).get(session_id)
+        if not isinstance(sess, dict):
+            raise MunchkinError(f"Unknown interrogation session '{session_id}'.")
+        if sess.get("status") in {"done", "aborted"}:
+            raise MunchkinError(f"Interrogation '{session_id}' is already {sess.get('status')}.")
+
+        confirmed = {int(i) for i in (sess.get("confirmed_discards") or [])}
+        for d in norm_discards:
+            if d["id"] not in confirmed:
+                did = d["id"]
+                raise MunchkinError(
+                    f"Cannot discard intent #{did} without explicit user 'yes' confirmation via "
+                    f"munchkin_interrogate_ask(obsolete_intent_id={did})."
+                )
+
+        questions = sess.setdefault("questions", [])
+        if questions and questions[-1].get("answer") is None:
+            questions.pop()
+
+        now_str = time.strftime("%Y-%m-%d %H:%M")
+        src_convo = session_key(str(sess["agent"]), str(sess["convo_id"]))
+        mutate_corpus = sess.get("scope") == "repo" or bool(norm_discards or norm_updates or norm_adds)
+        if mutate_corpus:
+            corpus = read_intent_corpus(repo_root)
+            by_id = {int(e["id"]): dict(e) for e in corpus["entries"]}
+            for d in norm_discards:
+                if d["id"] not in by_id:
+                    raise MunchkinError(f"Cannot discard unknown or inactive intent #{d['id']}.")
+                removed = by_id.pop(d["id"])
+                discarded_out.append({"id": d["id"], "topic": removed.get("topic", ""), "reason": d["reason"]})
+            for u in norm_updates:
+                if u["id"] not in by_id:
+                    raise MunchkinError(f"Cannot update unknown intent #{u['id']}.")
+                ent = by_id[u["id"]]
+                if u["topic"]:
+                    ent["topic"] = u["topic"]
+                ent["statement"] = u["statement"]
+                ent["source_convo"] = src_convo
+                ent["updated_at"] = now_str
+                by_id[u["id"]] = ent
+                updated_out.append(dict(ent))
+            next_iid = int(corpus.get("next_intent_id", 1))
+            for a in norm_adds:
+                ent = {
+                    "id": next_iid,
+                    "topic": a["topic"],
+                    "statement": a["statement"],
+                    "source_convo": src_convo,
+                    "updated_at": now_str,
+                }
+                by_id[next_iid] = ent
+                added_out.append(dict(ent))
+                next_iid += 1
+            corpus["next_intent_id"] = next_iid
+            corpus["entries"] = sorted(by_id.values(), key=lambda e: int(e["id"]))
+            atomic_write_text(intent_path(repo_root), dumps_intent_yaml(corpus))
+
+        log_text = _format_interrogate_log(sess, clean_summary, added_out, updated_out, discarded_out)
+        if sess.get("scope") == "repo":
+            _append_file_block(intent_log_path(repo_root), src_convo, log_text)
+        elif sess.get("issue_id") is not None:
+            iid = int(sess["issue_id"])
+            rec = get_issue(repo_root, iid)
+            append_history(repo_root, iid, f"{sess['agent']} ({str(sess['convo_id'])[:8]})", log_text, role="agent")
+            new_data = dict(rec.data)
+            changed_yaml = False
+            if issue_summary is not None and str(issue_summary).strip():
+                new_data["issue_summary"] = str(issue_summary).strip()
+                changed_yaml = True
+            if proposed_fix is not None and str(proposed_fix).strip():
+                new_data["proposed_fix"] = str(proposed_fix).strip()
+                changed_yaml = True
+            if staging is not None and str(staging).strip() and rec.bucket == "staged":
+                new_data["staging"] = str(staging).strip()
+                changed_yaml = True
+            if changed_yaml:
+                atomic_write_text(rec.path, dumps_issue_yaml(new_data))
+                rec.data = new_data
+            updated_issue = rec.summary_dict()
+
+        sess["status"] = "done"
+        sess["summary"] = clean_summary
+        sess["result"] = {
+            "added": added_out,
+            "updated": updated_out,
+            "discarded": discarded_out,
+            "issue_updated": updated_issue is not None,
+        }
+        sess["updated_at"] = time.time()
+        st.setdefault("stop_retries", {}).pop(src_convo, None)
+
+    out: dict[str, Any] = {
+        "ok": True,
+        "session_id": session_id,
+        "status": "done",
+        "scope": sess.get("scope"),
+        "summary": clean_summary,
+        "added": added_out,
+        "updated": updated_out,
+        "discarded": discarded_out,
+    }
+    if updated_issue is not None:
+        out["issue"] = updated_issue
+    return out
+
+
+# ── Codebase/target health assessment (:MunchkinAssess) ─────────────────────
+
+_ASSESS_SKIP_DIRS = frozenset(
+    {".git", ".munchkin", ".agents", "__pycache__", "node_modules", ".venv", "venv", "dist", "build"}
+)
+
+
+def _sha256_file(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def _intent_corpus_hash(repo_root: Path) -> str:
+    ip = intent_path(repo_root)
+    return _sha256_file(ip) if ip.is_file() else ""
+
+
+def _is_binary_file(path: Path) -> bool:
+    try:
+        with open(path, "rb") as fh:
+            chunk = fh.read(4096)
+        return b"\x00" in chunk
+    except OSError:
+        return True
+
+
+def _norm_rel_target(repo_root: Path, target: str | None) -> tuple[str, Path]:
+    root = repo_root.resolve()
+    raw = str(target or "").strip()
+    if raw in {"", ".", "./"}:
+        return ".", root
+    cand = Path(raw)
+    abs_p = (cand if cand.is_absolute() else (root / cand)).resolve()
+    try:
+        rel = abs_p.relative_to(root)
+    except ValueError as exc:
+        raise MunchkinError(f"Assessment target '{raw}' must be inside repo root.") from exc
+    if not abs_p.exists():
+        raise MunchkinError(f"Assessment target not found: '{raw}'.")
+    rel_posix = rel.as_posix()
+    return ("." if rel_posix == "." else rel_posix.strip("/")), abs_p
+
+
+def _is_excluded_rel(rel_posix: str) -> bool:
+    parts = rel_posix.split("/")
+    return any(p in {".munchkin", ".agents", ".git"} for p in parts)
+
+
+def _list_repo_files(repo_root: Path, rel_target: str = ".") -> list[str]:
+    root = repo_root.resolve()
+    target_path = root if rel_target == "." else (root / rel_target)
+    if target_path.is_symlink():
+        return []
+    if target_path.is_file():
+        return [] if _is_excluded_rel(rel_target) or _is_binary_file(target_path) else [rel_target]
+
+    rels: list[str] = []
+    if (root / ".git").exists():
+        cmd = ["git", "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard"]
+        if rel_target != ".":
+            cmd.extend(["--", rel_target])
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+        except (OSError, subprocess.SubprocessError):
+            proc = None
+        if proc is not None and proc.returncode == 0:
+            for ln in proc.stdout.splitlines():
+                p_str = ln.strip()
+                if p_str.startswith("./"):
+                    p_str = p_str[2:]
+                if not p_str or _is_excluded_rel(p_str):
+                    continue
+                fp = root / p_str
+                if fp.is_symlink() or not fp.is_file() or _is_binary_file(fp):
+                    continue
+                try:
+                    fp.resolve().relative_to(root)
+                except ValueError:
+                    continue
+                rels.append(p_str)
+            return sorted(set(rels))
+
+    for dirpath, dirnames, filenames in os.walk(target_path, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d not in _ASSESS_SKIP_DIRS)
+        for fn in sorted(filenames):
+            if fn == ".DS_Store":
+                continue
+            fp = Path(dirpath) / fn
+            if fp.is_symlink() or not fp.is_file() or _is_binary_file(fp):
+                continue
+            try:
+                rel = fp.resolve().relative_to(root).as_posix()
+            except ValueError:
+                continue
+            if not _is_excluded_rel(rel):
+                rels.append(rel)
+    return sorted(set(rels))
+
+
+def read_assessments(repo_root: Path) -> dict[str, Any]:
+    ap = assess_path(repo_root)
+    if not ap.is_file():
+        return {"version": 1, "entries": {}}
+    try:
+        data = json.loads(ap.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("entries"), dict):
+            return {"version": int(data.get("version", 1)), "entries": dict(data["entries"])}
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {"version": 1, "entries": {}}
+
+
+def _eval_file_entry(
+    repo_root: Path,
+    rel_p: str,
+    entries: dict[str, Any],
+    cur_intent_hash: str,
+    pending_files: set[str],
+) -> dict[str, Any]:
+    ent = entries.get(rel_p)
+    name = rel_p.rsplit("/", 1)[-1]
+    base: dict[str, Any] = {
+        "path": rel_p,
+        "name": name,
+        "kind": "file",
+        "assessed": False,
+        "stale": False,
+        "stale_reasons": [],
+        "assessing": rel_p in pending_files,
+        "intent_score": None,
+        "bug_confidence": None,
+        "health_score": None,
+        "summary": "",
+        "intent_gaps": [],
+        "bug_risks": [],
+        "agent": "",
+        "convo_id": "",
+        "updated_at": "",
+        "total_files": 1,
+        "assessed_files": 0,
+        "stale_files": 0,
+    }
+    if not isinstance(ent, dict):
+        return base
+
+    cur_fhash = _sha256_file(repo_root / rel_p)
+    reasons: list[str] = []
+    if ent.get("file_hash", "") != cur_fhash:
+        reasons.append("file modified")
+    if ent.get("intent_hash", "") != cur_intent_hash:
+        reasons.append("intent updated")
+
+    isc = int(ent.get("intent_score", 0))
+    bsc = int(ent.get("bug_confidence", 0))
+    hsc = int(ent.get("health_score", round((isc + bsc) / 2)))
+    stale = bool(reasons)
+    base.update({
+        "assessed": True,
+        "stale": stale,
+        "stale_reasons": reasons,
+        "intent_score": isc,
+        "bug_confidence": bsc,
+        "health_score": hsc,
+        "summary": str(ent.get("summary") or ""),
+        "intent_gaps": [str(x) for x in (ent.get("intent_gaps") or [])],
+        "bug_risks": [str(x) for x in (ent.get("bug_risks") or [])],
+        "agent": str(ent.get("agent") or ""),
+        "convo_id": str(ent.get("convo_id") or ""),
+        "updated_at": str(ent.get("updated_at") or ""),
+        "assessed_files": 1,
+        "stale_files": 1 if stale else 0,
+    })
+    return base
+
+
+def _eval_dir_entry(
+    dir_rel: str,
+    file_evals: dict[str, dict[str, Any]],
+    entries: dict[str, Any],
+    cur_intent_hash: str,
+    pending_map: dict[str, Any],
+) -> dict[str, Any]:
+    prefix = "" if dir_rel == "." else (dir_rel + "/")
+    descendants = [fe for fp, fe in file_evals.items() if (dir_rel == "." or fp.startswith(prefix))]
+    total = len(descendants)
+    assessed = [fe for fe in descendants if fe["assessed"]]
+    stale_count = sum(1 for fe in assessed if fe["stale"])
+    direct = entries.get(dir_rel) if isinstance(entries.get(dir_rel), dict) else None
+
+    intent_avg: int | None = None
+    bug_avg: int | None = None
+    health_avg: int | None = None
+    if assessed:
+        intent_avg = round(sum(int(fe["intent_score"]) for fe in assessed) / len(assessed))
+        bug_avg = round(sum(int(fe["bug_confidence"]) for fe in assessed) / len(assessed))
+        health_avg = round((intent_avg + bug_avg) / 2)
+    elif direct is not None:
+        intent_avg = int(direct.get("intent_score", 0))
+        bug_avg = int(direct.get("bug_confidence", 0))
+        health_avg = round((intent_avg + bug_avg) / 2)
+
+    reasons: list[str] = []
+    if stale_count > 0:
+        reasons.append(f"{stale_count} stale file(s)")
+    if direct is not None and direct.get("intent_hash", "") != cur_intent_hash:
+        reasons.append("intent updated")
+
+    gaps: list[str] = [str(x) for x in (direct.get("intent_gaps") or [])] if direct else []
+    risks: list[str] = [str(x) for x in (direct.get("bug_risks") or [])] if direct else []
+    if not gaps:
+        for fe in assessed:
+            for g in fe.get("intent_gaps") or []:
+                gaps.append(f"[{fe['path']}] {g}")
+                if len(gaps) >= 12:
+                    break
+            if len(gaps) >= 12:
+                break
+    if not risks:
+        for fe in assessed:
+            for rk in fe.get("bug_risks") or []:
+                risks.append(f"[{fe['path']}] {rk}")
+                if len(risks) >= 12:
+                    break
+            if len(risks) >= 12:
+                break
+
+    assessing = dir_rel in pending_map or any(fe.get("assessing") for fe in descendants)
+    name = "." if dir_rel == "." else dir_rel.rsplit("/", 1)[-1]
+    return {
+        "path": dir_rel,
+        "name": name,
+        "kind": "dir",
+        "assessed": bool(assessed) or (direct is not None),
+        "stale": bool(reasons),
+        "stale_reasons": reasons,
+        "assessing": assessing,
+        "intent_score": intent_avg,
+        "bug_confidence": bug_avg,
+        "health_score": health_avg,
+        "summary": str(direct.get("summary") or "") if direct else (
+            f"Aggregated across {len(assessed)}/{total} assessed file(s)." if assessed else "Not yet assessed."
+        ),
+        "intent_gaps": gaps,
+        "bug_risks": risks,
+        "agent": str(direct.get("agent") or "") if direct else "",
+        "convo_id": str(direct.get("convo_id") or "") if direct else "",
+        "updated_at": str(direct.get("updated_at") or "") if direct else "",
+        "total_files": total,
+        "assessed_files": len(assessed),
+        "stale_files": stale_count,
+    }
+
+
+def get_assess_view(repo_root: Path, target: str | None = None) -> dict[str, Any]:
+    """Build Oil-style directory listing, rolled-up health scores, and target detail."""
+    if not is_initialized(repo_root):
+        return {"ok": True, "initialized": False}
+
+    rel_target, abs_target = _norm_rel_target(repo_root, target)
+    target_kind = "file" if abs_target.is_file() else "dir"
+    if target_kind == "file":
+        view_dir = rel_target.rsplit("/", 1)[0] if "/" in rel_target else "."
+    else:
+        view_dir = rel_target
+
+    parent_dir: str | None
+    if view_dir == ".":
+        parent_dir = None
+    elif "/" in view_dir:
+        parent_dir = view_dir.rsplit("/", 1)[0]
+    else:
+        parent_dir = "."
+
+    st = read_state(repo_root)
+    doc = read_assessments(repo_root)
+    entries = doc.get("entries", {})
+    cur_intent_hash = _intent_corpus_hash(repo_root)
+
+    pending_map = st.get("pending_assessments", {})
+    pending_files: set[str] = set()
+    for pinfo in pending_map.values():
+        if isinstance(pinfo, dict):
+            for fp in pinfo.get("files") or []:
+                pending_files.add(str(fp))
+
+    all_files = _list_repo_files(repo_root, ".")
+    file_evals = {
+        fp: _eval_file_entry(repo_root, fp, entries, cur_intent_hash, pending_files)
+        for fp in all_files
+    }
+
+    dir_subfolders: dict[str, set[str]] = {}
+    dir_files: dict[str, list[str]] = {}
+    for fp in all_files:
+        parts = fp.split("/")
+        for i in range(len(parts) - 1):
+            parent = "." if i == 0 else "/".join(parts[:i])
+            child_d = "/".join(parts[: i + 1])
+            dir_subfolders.setdefault(parent, set()).add(child_d)
+        file_parent = "." if len(parts) == 1 else "/".join(parts[:-1])
+        dir_files.setdefault(file_parent, []).append(fp)
+
+    def _build_tree_children(parent_rel: str, depth: int) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for sub_d in sorted(dir_subfolders.get(parent_rel, ())):
+            node = _eval_dir_entry(sub_d, file_evals, entries, cur_intent_hash, pending_map)
+            node["depth"] = depth
+            node["parent_path"] = parent_rel
+            node["children"] = _build_tree_children(sub_d, depth + 1)
+            out.append(node)
+        for fp in sorted(dir_files.get(parent_rel, ())):
+            fnode = dict(file_evals[fp])
+            fnode["depth"] = depth
+            fnode["parent_path"] = parent_rel
+            out.append(fnode)
+        return out
+
+    tree = _build_tree_children(view_dir, 0)
+    children = [{k: v for k, v in n.items() if k != "children"} for n in tree]
+
+    dir_eval = _eval_dir_entry(view_dir, file_evals, entries, cur_intent_hash, pending_map)
+    target_eval = file_evals.get(rel_target) if target_kind == "file" else dir_eval
+    if target_eval is None:
+        target_eval = _eval_file_entry(repo_root, rel_target, entries, cur_intent_hash, pending_files)
+
+    sessions = sorted(
+        st.get("sessions", {}).values(),
+        key=lambda s: (-float(s.get("updated_at", 0.0) or 0.0), str(s.get("agent", "")), str(s.get("convo_id", ""))),
+    )
+    return {
+        "ok": True,
+        "initialized": True,
+        "target": rel_target,
+        "target_kind": target_kind,
+        "view_dir": view_dir,
+        "parent_dir": parent_dir,
+        "target_eval": target_eval,
+        "dir_eval": dir_eval,
+        "children": children,
+        "tree": tree,
+        "pending_assessments": [dict(v) for v in pending_map.values() if isinstance(v, dict)],
+        "sessions": sessions,
+    }
+
+
+def _prune_covered_targets(raw_targets: list[tuple[str, Path]]) -> list[tuple[str, Path]]:
+    seen: dict[str, Path] = {rel: absp for rel, absp in raw_targets}
+    if "." in seen:
+        return [(".", seen["."])]
+    ordered = sorted(seen.keys(), key=lambda p: (p.count("/"), p))
+    kept: list[tuple[str, Path]] = []
+    kept_rels: list[str] = []
+    for rel in ordered:
+        if any(rel.startswith(anc + "/") for anc in kept_rels):
+            continue
+        kept.append((rel, seen[rel]))
+        kept_rels.append(rel)
+    return kept
+
+
+def start_assessment(
+    repo_root: Path,
+    *,
+    target: str | None = None,
+    targets: list[str] | None = None,
+    agent: str,
+    convo_id: str,
+    preflight_fn: Callable[[Path, str, str, dict[str, Any]], dict[str, Any]],
+    dispatch_fn: Callable[[Path, str, str, str, dict[str, Any], list[IssueRecord]], dict[str, Any]],
+) -> dict[str, Any]:
+    """Dispatch recursive code + intent assessment for one or more files/directories (or repo)."""
+    if not agent or not convo_id:
+        raise MunchkinError("Assessment requires agent and convo_id.")
+    clean_targets = [str(t) for t in (targets or []) if str(t).strip()]
+    raw_list = clean_targets if clean_targets else [str(target or ".")]
+    norm_pairs = _prune_covered_targets([_norm_rel_target(repo_root, raw_t) for raw_t in raw_list])
+    target_infos: list[tuple[str, str, list[str]]] = []
+    for rel_t, abs_t in norm_pairs:
+        kind_t = "file" if abs_t.is_file() else "dir"
+        flist = _list_repo_files(repo_root, rel_t)
+        if not flist:
+            raise MunchkinError(f"No assessable source files found under '{rel_t}'.")
+        target_infos.append((rel_t, kind_t, flist))
+
+    target_files = sorted({fp for _, _, flist in target_infos for fp in flist})
+    rel_target, kind, _ = target_infos[0]
+    norm_targets = [r for r, _, _ in target_infos]
+
+    with _locked_state(repo_root) as st:
+        _reconcile_state_dict(repo_root, st)
+        resolved_convo = resolve_convo_id(repo_root, agent, convo_id, allow_new=False, state=st)
+        pf = preflight_fn(repo_root, agent, resolved_convo, st)
+        if not pf.get("ok"):
+            raise MunchkinError(pf.get("error", "Preflight failed for assessment target."))
+
+        pending = st.setdefault("pending_assessments", {})
+        now_ts = time.time()
+        for t_rel, t_kind, t_files in target_infos:
+            pending[t_rel] = {
+                "target": t_rel,
+                "kind": t_kind,
+                "agent": agent,
+                "convo_id": resolved_convo,
+                "files": t_files,
+                "started_at": now_ts,
+            }
+        st.setdefault("stop_retries", {}).pop(session_key(agent, resolved_convo), None)
+
+    listed_preview = "\n".join(f"  - {fp}" for fp in target_files[:40])
+    more_line = f"\n  ... (+{len(target_files) - 40} more files)" if len(target_files) > 40 else ""
+    targets_disp = ", ".join(norm_targets)
+    scope_desc = (
+        f"target '{rel_target}' ({kind}, {len(target_files)} file(s))"
+        if len(norm_targets) == 1
+        else f"targets [{targets_disp}] ({len(target_files)} file(s))"
+    )
+    prompt = (
+        f"Munchkin health assessment requested for {scope_desc}:\n\n"
+        f"Files in scope:\n{listed_preview}{more_line}\n\n"
+        "Instructions (STRICT — do NOT give easy or inflated default scores):\n"
+        "1. Mandatory reads FIRST: call munchkin_get_intent() to load valid repo intent, then read EVERY file in scope "
+        "(never guess from filenames).\n"
+        "2. Calibrate BOTH sub-scores per file against anchored bands — differentiate sharply across files:\n"
+        "   - intent_score (0–100) [intent alignment & why-it-exists clarity]:\n"
+        "       90–100: Purpose AND all non-obvious policies/thresholds/trade-offs match `.munchkin/intent.yaml` or unambiguous specs.\n"
+        "       70–89 : Role is clear, minor defaults/edge-case policies are inferred rather than confirmed.\n"
+        "       45–69 : Contains unexplained magic numbers, non-obvious fallbacks, silent policies, or choices where an engineer asks 'is this intentional?'. "
+        "If `.munchkin/intent.yaml` is empty and a file encodes non-obvious policy decisions, intent_score MUST be <= 70.\n"
+        "       0–44  : Contradicts `.munchkin/intent.yaml`, looks like dead/abandoned logic, or intent cannot be safely inferred.\n"
+        "   - bug_confidence (0–100) [confidence the file is bug-free]:\n"
+        "       90–100: Simple/clear invariants, explicit error handling, and verified test coverage.\n"
+        "       70–89 : Solid overall, minor untested edge cases or subtle assumptions.\n"
+        "       45–69 : Concrete hazards (missing bounds/validation, race/state bugs, silent error swallowing, fragile branches).\n"
+        "       0–44  : Confirmed bug(s) or high-probability failure present in the code right now.\n"
+        "3. Anti-laziness rules:\n"
+        "   - NEVER assign uniform default scores (like 80/85 across every file).\n"
+        "   - If intent_score < 90, `intent_gaps` MUST list concrete symbol/policy questions (no generic filler like 'add docs').\n"
+        "   - If bug_confidence < 90, `bug_risks` MUST cite specific functions, branches, or failure modes (no generic 'add tests').\n"
+        f"4. Record all file entries in batch via munchkin_record_assessment(target='{rel_target}', entries=[...]) before ending your turn."
+    )
+    try:
+        res = dispatch_fn(repo_root, agent, resolved_convo, prompt, pf, [])
+    except Exception as exc:
+        res = {"ok": False, "error": str(exc)}
+    if not res.get("ok"):
+        with _locked_state(repo_root) as st:
+            for t_rel in norm_targets:
+                st.get("pending_assessments", {}).pop(t_rel, None)
+        raise MunchkinError(str(res.get("error") or "Failed to dispatch assessment prompt."))
+
+    return {
+        "ok": True,
+        "target": rel_target,
+        "targets": norm_targets,
+        "kind": kind,
+        "file_count": len(target_files),
+        "agent": agent,
+        "convo_id": resolved_convo,
+        **res,
+    }
+
+
+def _norm_str_list(val: Any, field_name: str) -> list[str]:
+    if val is None:
+        return []
+    if not isinstance(val, list):
+        raise MunchkinError(f"{field_name} must be a list of strings.")
+    return [str(x).strip() for x in val if str(x).strip()]
+
+
+def record_assessment(
+    repo_root: Path,
+    *,
+    entries: list[dict[str, Any]],
+    target: str | None = None,
+    agent: str = "agy",
+    convo_id: str = "",
+) -> dict[str, Any]:
+    """Persist calibrated intent/bug scores and file/intent hashes into `.munchkin/assess.json`."""
+    if not entries or not isinstance(entries, list):
+        raise MunchkinError("entries must be a non-empty list of assessment records.")
+
+    cur_intent_hash = _intent_corpus_hash(repo_root)
+    now_str = time.strftime("%Y-%m-%d %H:%M")
+    recorded_paths: list[str] = []
+
+    with _locked_state(repo_root) as st:
+        doc = read_assessments(repo_root)
+        stored_entries = doc.setdefault("entries", {})
+
+        for raw in entries:
+            if not isinstance(raw, dict) or not str(raw.get("path") or "").strip():
+                raise MunchkinError("Each assessment entry must include a non-empty 'path'.")
+            rel_p, abs_p = _norm_rel_target(repo_root, str(raw["path"]))
+            if _is_excluded_rel(rel_p):
+                raise MunchkinError(f"Excluded internal path cannot be recorded: '{rel_p}'.")
+            isc = max(0, min(100, _parse_int_id(raw.get("intent_score"), "intent_score")))
+            bsc = max(0, min(100, _parse_int_id(raw.get("bug_confidence"), "bug_confidence")))
+            hsc = round((isc + bsc) / 2)
+            fhash = _sha256_file(abs_p) if abs_p.is_file() else ""
+            stored_entries[rel_p] = {
+                "path": rel_p,
+                "kind": "file" if abs_p.is_file() else "dir",
+                "intent_score": isc,
+                "bug_confidence": bsc,
+                "health_score": hsc,
+                "summary": str(raw.get("summary") or "").strip(),
+                "intent_gaps": _norm_str_list(raw.get("intent_gaps"), "intent_gaps"),
+                "bug_risks": _norm_str_list(raw.get("bug_risks"), "bug_risks"),
+                "file_hash": fhash,
+                "intent_hash": cur_intent_hash,
+                "agent": str(agent),
+                "convo_id": str(convo_id),
+                "updated_at": now_str,
+            }
+            recorded_paths.append(rel_p)
+
+        atomic_write_text(assess_path(repo_root), json.dumps(doc, indent=2, sort_keys=True) + "\n")
+
+        pending = st.setdefault("pending_assessments", {})
+        rec_set = set(recorded_paths)
+        norm_t: str | None = None
+        if target is not None and str(target).strip():
+            with suppress(MunchkinError):
+                norm_t, _ = _norm_rel_target(repo_root, str(target))
+                pending.pop(norm_t, None)
+        for pkey, pinfo in list(pending.items()):
+            if not isinstance(pinfo, dict):
+                pending.pop(pkey, None)
+                continue
+            if norm_t and norm_t != "." and pkey.startswith(norm_t + "/"):
+                pending.pop(pkey, None)
+                continue
+            orig_files = pinfo.get("files") or []
+            rem = [str(f) for f in orig_files if str(f) not in rec_set]
+            if pkey in rec_set or not rem:
+                pending.pop(pkey, None)
+            elif len(rem) != len(orig_files):
+                pinfo["files"] = rem
+        if convo_id:
+            st.setdefault("stop_retries", {}).pop(session_key(agent, convo_id), None)
+
+    return {
+        "ok": True,
+        "recorded": recorded_paths,
+        "count": len(recorded_paths),
+        "assess_file": str(assess_path(repo_root)),
+    }

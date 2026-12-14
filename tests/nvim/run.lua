@@ -11,11 +11,13 @@ local T = {
 
 local LUA_MODULES = {
   "munchkin",
+  "munchkin.assess",
   "munchkin.board",
   "munchkin.cli",
   "munchkin.commands",
   "munchkin.config",
   "munchkin.health",
+  "munchkin.interrogate",
   "munchkin.issue",
   "munchkin.ui",
   "munchkin.windows",
@@ -170,15 +172,15 @@ local DOMAIN_FILES = {
   "tests/nvim/test_commands.lua",
   "tests/nvim/test_board.lua",
   "tests/nvim/test_issue.lua",
+  "tests/nvim/test_interrogate.lua",
+  "tests/nvim/test_assess.lua",
   "tests/nvim/test_watcher.lua",
   "tests/nvim/test_health.lua",
   "tests/nvim/test_contract.lua", -- Must run last so call witnesses observe all prior suites
 }
 
 install_call_witnesses()
-witness_active = true
 require("munchkin").setup({ watch = false })
-witness_active = false
 init_lua_cov()
 
 local listed_files = {}

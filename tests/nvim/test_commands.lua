@@ -179,6 +179,12 @@ print(__import__("json").dumps(res))
           return false
         end, "MCP subprocess never registered PID in .state.json")
 
+        stdin_pipe:write('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n')
+        h.wait_for(3000, function()
+          return stdout_buf:find('"serverInfo"', 1, true) ~= nil
+        end, "MCP subprocess did not respond to initialize")
+        stdin_pipe:write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+
         vim.cmd("MunchkinRestart")
         h.assert_contains(msgs[#msgs].msg, "signaled=1 MCP process")
         h.wait_for(3000, function()
@@ -186,15 +192,16 @@ print(__import__("json").dumps(res))
         end, "Live MCP server did not emit notifications/tools/list_changed after :MunchkinRestart")
         h.assert_false(exited, ":MunchkinRestart reload should keep MCP process running")
 
-        -- Verify same process still responds to initialize after reload
-        stdin_pipe:write('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n')
+        -- Verify reloaded process still answers RPCs with full tools list
+        stdin_pipe:write('{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n')
         h.wait_for(3000, function()
-          return stdout_buf:find('"serverInfo"', 1, true) ~= nil
-        end, "Reloaded MCP process did not respond to initialize")
+          return stdout_buf:find('"munchkin_record_assessment"', 1, true) ~= nil
+        end, "Reloaded MCP process did not respond to tools/list")
 
         vim.cmd("MunchkinRestart!")
         h.assert_contains(msgs[#msgs].msg, "restarted (hard")
         h.assert_contains(msgs[#msgs].msg, "signaled=1 MCP process")
+        h.assert_eq(msgs[#msgs].level, vim.log.levels.WARN)
         h.wait_for(3000, function() return exited end, ":MunchkinRestart! must terminate MCP server process")
         h.assert_true(exit_code ~= nil)
       end)

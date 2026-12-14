@@ -33,6 +33,8 @@ CLI_SUBCOMMANDS = (
     "apply",
     "kick",
     "chat",
+    "interrogate",
+    "assess",
     "hook",
     "mcp",
 )
@@ -121,12 +123,31 @@ def _build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--id", type=int, required=True)
     p_chat.add_argument("--message", required=True)
 
+    p_int = add("interrogate")
+    p_int.add_argument("action", choices=("start", "answer", "stop", "status", "intent"))
+    p_int.add_argument("--id", type=int, default=None)
+    p_int.add_argument("--agent", default=None)
+    p_int.add_argument("--convo", default=None)
+    p_int.add_argument("--session", default=None)
+    p_int.add_argument("--focus", default=None)
+    p_int.add_argument("--answer", default=None)
+    p_int.add_argument("--note", default="")
+    p_int.add_argument("--force", action="store_true")
+
+    p_assess = add("assess")
+    p_assess.add_argument("action", choices=("run", "view", "record"))
+    p_assess.add_argument("--target", default=".")
+    p_assess.add_argument("--targets", nargs="*", default=None)
+    p_assess.add_argument("--agent", default=None)
+    p_assess.add_argument("--convo", default=None)
+    p_assess.add_argument("--payload", default=None)
+
     add("hook", repo=False).add_argument("event")
     add("mcp")
     return parser
 
 
-def _dispatch(args: argparse.Namespace, repo_root: Path) -> tuple[dict[str, Any], int]:
+def _dispatch(args: argparse.Namespace, repo_root: Path, *, in_worker: bool = False) -> tuple[dict[str, Any], int]:
     cmd = args.cmd
     try:
         if cmd == "init":
@@ -172,6 +193,8 @@ def _dispatch(args: argparse.Namespace, repo_root: Path) -> tuple[dict[str, Any]
         elif cmd == "transfer":
             res = store.transfer_issue(repo_root, args.issue_id, args.agent, args.convo_id)
         elif cmd == "apply":
+            if in_worker and args.payload is None:
+                raise store.MunchkinError("apply requires --payload in worker mode.")
             raw_json = args.payload if args.payload is not None else sys.stdin.read()
             payload = json.loads(raw_json) if (raw_json and raw_json.strip()) else {}
             if not isinstance(payload, dict):
@@ -181,11 +204,114 @@ def _dispatch(args: argparse.Namespace, repo_root: Path) -> tuple[dict[str, Any]
             res = store.kick_message(repo_root, args.agent, args.convo, args.message, transport.preflight_target, transport.dispatch_target)
         elif cmd == "chat":
             res = store.chat_issue(repo_root, args.id, args.message, transport.preflight_target, transport.dispatch_target)
+        elif cmd == "interrogate":
+            act = args.action
+            if act == "start":
+                res = store.start_interrogation(
+                    repo_root,
+                    issue_id=args.id,
+                    agent=args.agent,
+                    convo_id=args.convo,
+                    focus_path=args.focus,
+                    preflight_fn=transport.preflight_target,
+                    dispatch_fn=transport.dispatch_target,
+                )
+            elif act == "answer":
+                if not args.session or not args.answer:
+                    raise store.MunchkinError("interrogate answer requires --session and --answer.")
+                res = store.answer_interrogation(
+                    repo_root,
+                    session_id=args.session,
+                    answer=args.answer,
+                    note=args.note,
+                    preflight_fn=transport.preflight_target,
+                    dispatch_fn=transport.dispatch_target,
+                )
+            elif act == "stop":
+                if not args.session:
+                    raise store.MunchkinError("interrogate stop requires --session.")
+                res = store.stop_interrogation(
+                    repo_root,
+                    session_id=args.session,
+                    force=bool(args.force),
+                    preflight_fn=transport.preflight_target,
+                    dispatch_fn=transport.dispatch_target,
+                )
+            elif act == "status":
+                res = store.get_interrogate_status(repo_root, session_id=args.session, issue_id=args.id)
+            else:
+                res = store.get_intent_corpus(repo_root)
+        elif cmd == "assess":
+            act = args.action
+            if act == "view":
+                res = store.get_assess_view(repo_root, target=args.target)
+            elif act == "run":
+                if not args.agent or not args.convo:
+                    raise store.MunchkinError("assess run requires --agent and --convo.")
+                res = store.start_assessment(
+                    repo_root,
+                    target=args.target,
+                    targets=args.targets or None,
+                    agent=args.agent,
+                    convo_id=args.convo,
+                    preflight_fn=transport.preflight_target,
+                    dispatch_fn=transport.dispatch_target,
+                )
+            else:
+                if in_worker and args.payload is None:
+                    raise store.MunchkinError("assess record requires --payload in worker mode.")
+                raw_json = args.payload if args.payload is not None else sys.stdin.read()
+                payload = json.loads(raw_json) if (raw_json and raw_json.strip()) else {}
+                if not isinstance(payload, dict):
+                    raise store.MunchkinError("assess record payload must be a JSON object.")
+                res = store.record_assessment(
+                    repo_root,
+                    entries=payload.get("entries") or [],
+                    target=payload.get("target") or args.target,
+                    agent=str(payload.get("agent") or args.agent or "agy"),
+                    convo_id=str(payload.get("convo_id") or args.convo or ""),
+                )
         else:
             return {"ok": False, "error": f"Unknown command: {cmd}"}, 1
         return res, (0 if res.get("ok", True) else 1)
-    except store.MunchkinError as exc:
+    except (store.MunchkinError, json.JSONDecodeError, ValueError) as exc:
         return {"ok": False, "error": str(exc)}, 1
+
+
+def _normalize_argv(raw_argv: list[str]) -> list[str]:
+    out = list(raw_argv)
+    # Find the subcommand while skipping leading --repo <val> / -C <val>.
+    subcmd = None
+    i = 0
+    while i < len(out):
+        tok = out[i]
+        if tok == "--":
+            break
+        if tok in ("--repo", "-C"):
+            i += 2
+            continue
+        if not tok.startswith("-"):
+            subcmd = tok
+            break
+        i += 1
+    if subcmd in {"stage", "process", "approve"}:
+        rewritten: list[str] = []
+        skip_next = False
+        for idx, tok in enumerate(out):
+            if tok == "--":
+                rewritten.extend(out[idx:])
+                break
+            if skip_next:
+                rewritten.append(tok)
+                skip_next = False
+                continue
+            if tok in ("--repo", "-C"):
+                rewritten.append(tok)
+                skip_next = True
+                continue
+            rewritten.append("--all" if tok == "-all" else tok)
+        return rewritten
+    return out
 
 
 def _serve_worker(parser: argparse.ArgumentParser) -> int:
@@ -198,19 +324,30 @@ def _serve_worker(parser: argparse.ArgumentParser) -> int:
         payload: dict[str, Any]
         try:
             req = json.loads(line)
-            raw_argv = [str(x) for x in (req.get("args") or [])]
-            norm_argv = ["--all" if t == "-all" else t for t in raw_argv]
-            cwd = Path(req.get("cwd") or ".")
+            if not isinstance(req, dict):
+                raise ValueError("Worker request must be a JSON object.")
+            raw_args = req.get("args")
+            if raw_args is None:
+                raw_args = []
+            if not isinstance(raw_args, list):
+                raise ValueError("Worker 'args' must be a JSON list.")
+            raw_argv = [str(x) for x in raw_args]
+            norm_argv = _normalize_argv(raw_argv)
+            cwd_val = req.get("cwd")
+            cwd = Path(str(cwd_val) if cwd_val else ".")
             sys.stdout = sys.stderr
             try:
                 args = parser.parse_args(norm_argv)
+                if args.cmd in {"hook", "mcp"}:
+                    raise store.MunchkinError(f"'{args.cmd}' is not supported in worker mode.")
                 repo_attr = getattr(args, "repo", ".")
-                repo_root = (cwd / repo_attr).resolve()
-                payload, code = _dispatch(args, repo_root)
+                repo_root = (cwd / str(repo_attr)).resolve()
+                payload, code = _dispatch(args, repo_root, in_worker=True)
             finally:
                 sys.stdout = real_out
-        except SystemExit:
-            payload, code = {"ok": False, "error": "Invalid CLI arguments"}, 2
+        except SystemExit as exc:
+            exit_code = exc.code if isinstance(exc.code, int) else 2
+            payload, code = {"ok": False, "error": "Invalid CLI arguments"}, exit_code
         except Exception as exc:
             payload, code = {"ok": False, "error": str(exc)}, 1
         real_out.write(json.dumps({"code": code, "data": payload}) + "\n")
@@ -224,12 +361,20 @@ def main(argv: list[str] | None = None) -> int:
     if raw_argv == ["--worker"]:
         return _serve_worker(parser)
 
-    norm_argv = ["--all" if tok == "-all" else tok for tok in raw_argv]
+    norm_argv = _normalize_argv(raw_argv)
     args = parser.parse_args(norm_argv)
 
     if args.cmd == "hook":
         raw = sys.stdin.read().strip()
-        resp = hooks.handle_hook(args.event, json.loads(raw) if raw else {})
+        try:
+            hook_payload = json.loads(raw) if raw else {}
+        except Exception:
+            hook_payload = {}
+        try:
+            resp = hooks.handle_hook(args.event, hook_payload if isinstance(hook_payload, dict) else {})
+        except Exception as exc:
+            sys.stderr.write(f"munchkin hook {args.event} error: {exc}\n")
+            resp = {"decision": "allow"}
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
         return 0
@@ -238,7 +383,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "mcp":
         return mcp_server.serve_stdio(repo_root)
 
-    payload, code = _dispatch(args, repo_root)
+    try:
+        payload, code = _dispatch(args, repo_root)
+    except Exception as exc:
+        payload, code = {"ok": False, "error": str(exc)}, 1
     sys.stdout.write(json.dumps(payload) + "\n")
     sys.stdout.flush()
     return code

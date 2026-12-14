@@ -12,7 +12,15 @@ function M.plugin_root()
   return PLUGIN_ROOT
 end
 
+function M._clear_root_cache()
+  root_cache = {}
+end
+
 function M.repo_root()
+  local buf_repo = vim.b[0].munchkin_repo
+  if type(buf_repo) == "string" and buf_repo ~= "" then
+    return buf_repo
+  end
   if not root_au_ready then
     root_au_ready = true
     local grp = vim.api.nvim_create_augroup("MunchkinRepoCache", { clear = true })
@@ -24,8 +32,14 @@ function M.repo_root()
     })
   end
   local buf_name = vim.api.nvim_buf_get_name(0)
-  local start = (buf_name ~= "" and vim.uv.fs_stat(buf_name)) and vim.fs.dirname(buf_name) or vim.fn.getcwd()
   local cwd = vim.fn.getcwd()
+  local start = cwd
+  if buf_name ~= "" then
+    local st = vim.uv.fs_stat(buf_name)
+    if st then
+      start = (st.type == "directory") and buf_name or vim.fs.dirname(buf_name)
+    end
+  end
   local key = cwd .. "\0" .. start
   if root_cache[key] then
     return root_cache[key]
@@ -59,36 +73,48 @@ local function build_cmd(args)
   return cmd, { cwd = M.repo_root(), env = env, text = true }
 end
 
-local function decode_payload(code, decoded, raw_fallback, stderr)
-  if type(decoded) == "table" then
-    if code == 0 and decoded.ok ~= false then
-      return true, decoded
+local function decode_payload(code, decoded, raw_fallback, stderr, signal)
+  local tbl = type(decoded) == "table" and decoded or nil
+  if signal and signal ~= 0 then
+    return false, (tbl and tbl.error) or ("munchkin killed by signal " .. tostring(signal)), tbl
+  end
+  if tbl then
+    if code == 0 and tbl.ok ~= false then
+      return true, tbl
     end
-    return false, decoded.error or decoded
+    return false, tbl.error or tbl, tbl
   end
-  if code == 0 then
-    return true, { ok = true, raw = raw_fallback or "" }
-  end
-  return false, (stderr and stderr ~= "" and stderr) or ("munchkin exited with code " .. tostring(code))
+  local msg = (stderr and stderr ~= "" and stderr)
+    or (raw_fallback and raw_fallback ~= "" and ("invalid JSON from munchkin: " .. raw_fallback))
+    or ("munchkin exited with code " .. tostring(code))
+  return false, msg, nil
 end
 
 local function parse_result(res)
+  if type(res) ~= "table" then
+    return false, "munchkin process failed to execute", nil
+  end
   local stdout = vim.trim(res.stdout or "")
   local stderr = vim.trim(res.stderr or "")
   if stdout ~= "" then
     local ok_json, decoded = pcall(vim.json.decode, stdout)
     if ok_json and type(decoded) == "table" then
-      return decode_payload(res.code, decoded, stdout, stderr)
+      return decode_payload(res.code, decoded, stdout, stderr, res.signal)
     end
   end
-  return decode_payload(res.code, nil, stdout, stderr)
+  return decode_payload(res.code, nil, stdout, stderr, res.signal)
 end
 
-function M._stop_worker()
-  local w = worker
-  worker = nil
-  if w and w.proc then
-    w.dead = true
+function M._stop_worker(target)
+  local w = target or worker
+  if not w then
+    return
+  end
+  if worker == w then
+    worker = nil
+  end
+  w.dead = true
+  if w.proc then
     pcall(function() w.proc:write(nil) end)
     pcall(function() w.proc:kill("sigterm") end)
   end
@@ -147,9 +173,35 @@ local function ensure_worker()
   return w
 end
 
+local function is_readonly_args(args)
+  local cmd = args and args[1]
+  if cmd == "status" or cmd == "list" then
+    return true
+  end
+  if cmd == "assess" then
+    return args[2] == nil or args[2] == "view"
+  end
+  if cmd == "interrogate" then
+    return args[2] == "status" or args[2] == "intent"
+  end
+  return false
+end
+
 local function run_sync_oneshot(args)
   local cmd, sys_opts = build_cmd(args)
-  return parse_result(vim.system(cmd, sys_opts):wait())
+  sys_opts.timeout = 15000
+  local ok_spawn, proc = pcall(vim.system, cmd, sys_opts)
+  if not ok_spawn or not proc then
+    return false, "failed to spawn munchkin: " .. tostring(proc), nil
+  end
+  local ok_wait, res = pcall(function()
+    return proc:wait(15000)
+  end)
+  if not ok_wait or not res then
+    pcall(function() proc:kill("sigterm") end)
+    return false, "munchkin command timed out or wait failed", nil
+  end
+  return parse_result(res)
 end
 
 function M.run_sync(args)
@@ -166,7 +218,7 @@ function M.run_sync(args)
   end)
   if not req_ok or w.dead then
     w.busy = false
-    M._stop_worker()
+    M._stop_worker(w)
     return run_sync_oneshot(args)
   end
 
@@ -180,19 +232,28 @@ function M.run_sync(args)
   if done and line and not w.dead then
     local ok_json, wrap = pcall(vim.json.decode, line)
     if ok_json and type(wrap) == "table" and wrap.code ~= nil then
-      return decode_payload(wrap.code, wrap.data, line, nil)
+      return decode_payload(wrap.code, wrap.data, line, nil, 0)
     end
   end
-  M._stop_worker()
-  return run_sync_oneshot(args)
+  M._stop_worker(w)
+  if is_readonly_args(args) then
+    return run_sync_oneshot(args)
+  end
+  return false, "munchkin worker timed out or failed on mutating command; refresh state before retrying", nil
 end
 
 function M.run_async(args, on_done)
   local cmd, sys_opts = build_cmd(args)
-  vim.system(cmd, sys_opts, vim.schedule_wrap(function(res)
-    local ok, data_or_err = parse_result(res)
-    on_done(ok, data_or_err)
+  sys_opts.timeout = 330000
+  local ok_spawn, err_or_proc = pcall(vim.system, cmd, sys_opts, vim.schedule_wrap(function(res)
+    local ok, data_or_err, decoded = parse_result(res)
+    on_done(ok, data_or_err, decoded)
   end))
+  if not ok_spawn or not err_or_proc then
+    vim.schedule(function()
+      on_done(false, "failed to spawn munchkin: " .. tostring(err_or_proc), nil)
+    end)
+  end
 end
 
 return M

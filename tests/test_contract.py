@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import glob
 import io
 import json
 import os
@@ -39,17 +40,29 @@ def _run_cli(args: list[str]) -> tuple[int, dict]:
 
 class TestContractInterlocks(unittest.TestCase):
     def test_cli_subcommands_parity_and_probes(self):
-        # 1. Every subcommand invoked from lua/munchkin/commands.lua exists in CLI_SUBCOMMANDS
-        cmds_lua = _read("lua/munchkin/commands.lua")
-        lua_cli_calls = set(re.findall(r'cli\.run_(?:sync|async)\(\{\s*"([a-z]+)"', cmds_lua))
+        # 1. Every subcommand invoked from ANY lua/munchkin/*.lua file exists in CLI_SUBCOMMANDS
+        lua_cli_calls: set[str] = set()
+        nested_actions: dict[str, set[str]] = {"interrogate": set(), "assess": set()}
+        for lua_path in sorted(glob.glob(os.path.join(REPO_ROOT, "lua", "munchkin", "*.lua"))):
+            src = Path(lua_path).read_text(encoding="utf-8")
+            lua_cli_calls.update(re.findall(r'cli\.run_(?:sync|async)\(\{\s*"([a-z]+)"', src))
+            lua_cli_calls.update(re.findall(r'run_sync_checked\(\{\s*"([a-z]+)"', src))
+            lua_cli_calls.update(re.findall(r'(?:session_cmd|target_sync_cmd|target_async_cmd)\(\s*"([a-z]+)"', src))
+            for top, act in re.findall(r'"(interrogate|assess)"\s*,\s*"([a-z]+)"', src):
+                lua_cli_calls.add(top)
+                nested_actions[top].add(act)
+
         self.assertTrue(len(lua_cli_calls) > 0)
         for sub in lua_cli_calls:
             self.assertIn(sub, cli.CLI_SUBCOMMANDS, f"Lua calls unknown CLI subcommand '{sub}'")
+        self.assertTrue({"start", "answer", "stop", "status"}.issubset(nested_actions["interrogate"]))
+        self.assertTrue({"run", "view"}.issubset(nested_actions["assess"]))
 
         # 2. Every subcommand in CLI_SUBCOMMANDS is actively probed
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
             subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+            (repo / "app.py").write_text("def ok():\n    return True\n", encoding="utf-8")
 
             rc, res = _run_cli(["init", "--repo", str(repo)])
             self.assertEqual(rc, 0)
@@ -94,6 +107,33 @@ class TestContractInterlocks(unittest.TestCase):
                 rc, res = _run_cli([
                     "chat", "--repo", str(repo), "--id", "0",
                     "--message", "Probe issue convo message",
+                ])
+                self.assertEqual(rc, 0)
+
+                rc, res = _run_cli(["interrogate", "intent", "--repo", str(repo)])
+                self.assertEqual(rc, 0)
+                self.assertTrue(res["ok"])
+
+                rc, res = _run_cli(["interrogate", "start", "--repo", str(repo), "--id", "0"])
+                self.assertEqual(rc, 0)
+                sid = res["session"]["session_id"]
+
+                rc, res = _run_cli(["interrogate", "status", "--repo", str(repo), "--session", sid])
+                self.assertEqual(rc, 0)
+                self.assertEqual(res["session"]["session_id"], sid)
+
+                rc, res = _run_cli(["interrogate", "stop", "--repo", str(repo), "--session", sid])
+                self.assertEqual(rc, 0)
+
+                rc, res = _run_cli(["assess", "view", "--repo", str(repo)])
+                self.assertEqual(rc, 0)
+
+                rc, res = _run_cli(["assess", "run", "--repo", str(repo), "--target", "app.py", "--agent", "agy", "--convo", "c1"])
+                self.assertEqual(rc, 0)
+
+                rc, res = _run_cli([
+                    "assess", "record", "--repo", str(repo),
+                    "--payload", json.dumps({"entries": [{"path": "app.py", "intent_score": 80, "bug_confidence": 85, "summary": "Clean"}]}),
                 ])
                 self.assertEqual(rc, 0)
             finally:
@@ -141,7 +181,7 @@ class TestContractInterlocks(unittest.TestCase):
 
         probed = {
             "init", "restart", "pause", "resume", "clear", "status", "list", "create",
-            "stage", "process", "approve", "reopen", "transfer", "apply", "kick", "chat", "hook", "mcp",
+            "stage", "process", "approve", "reopen", "transfer", "apply", "kick", "chat", "interrogate", "assess", "hook", "mcp",
         }
         self.assertEqual(set(cli.CLI_SUBCOMMANDS), probed)
 
@@ -158,21 +198,79 @@ class TestContractInterlocks(unittest.TestCase):
             self.assertIn(name, readme, f"MCP tool {name} missing from README.md")
             self.assertIn(name, helpdoc, f"MCP tool {name} missing from doc/munchkin.txt")
 
+        # Non-gated/non-interactive tools must all be whitelisted in transport._HEADLESS_ALLOW_TOOLS
+        stripped_names = {n.removeprefix("munchkin_") for n in tool_names}
+        gated_or_interactive = {"mark_fixed", "drop_issue", "ask_agent"}
+        expected_headless = stripped_names - gated_or_interactive
+        self.assertEqual(set(transport._HEADLESS_ALLOW_TOOLS), expected_headless)
+
     def test_hook_events_plugin_gen_and_fuzz_parity(self):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
             plugin_gen.install_agy_plugin(repo, Path(REPO_ROOT))
             hooks_json = json.loads((repo / ".agents" / "plugins" / "munchkin" / "hooks.json").read_text(encoding="utf-8"))
             gen_events = set(hooks_json["munchkin"].keys())
+            post_entries = hooks_json["munchkin"]["PostToolUse"]
+            post_matcher = "|".join(e.get("matcher", "") for e in post_entries)
+            post_tools = {t for t in post_matcher.split("|") if t}
 
         self.assertEqual(gen_events, set(hooks.HOOK_EVENTS))
         self.assertEqual(set(hooks.HOOK_EVENTS), set(test_fuzz.FUZZED_HOOK_EVENTS))
+        expected_post = set(hooks.FILE_WRITE_TOOLS) | {"run_command", "invoke_subagent", "run_workflow"}
+        self.assertTrue(expected_post.issubset(post_tools), f"Missing PostToolUse matchers: {expected_post - post_tools}")
 
         readme = _read("README.md")
         helpdoc = _read("doc/munchkin.txt")
         for ev in hooks.HOOK_EVENTS:
             self.assertIn(ev, readme, f"Hook event {ev} missing from README.md")
             self.assertIn(ev, helpdoc, f"Hook event {ev} missing from doc/munchkin.txt")
+
+    def test_subprocess_cli_status_and_post_tool_use_probe(self):
+        env = dict(os.environ)
+        env["PYTHONPATH"] = PYTHON_DIR if not env.get("PYTHONPATH") else PYTHON_DIR + os.pathsep + env["PYTHONPATH"]
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+            res_init = subprocess.run(
+                [sys.executable, "-m", "munchkin.cli", "init", "--repo", str(repo)],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            self.assertTrue(json.loads(res_init.stdout)["ok"])
+
+            res_st = subprocess.run(
+                [sys.executable, "-m", "munchkin.cli", "status", "--repo", str(repo)],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            self.assertTrue(json.loads(res_st.stdout)["initialized"])
+
+            start_in = json.dumps({
+                "workspacePaths": [str(repo)],
+                "conversationId": "c1",
+            })
+            res_start = subprocess.run(
+                [sys.executable, "-m", "munchkin.cli", "hook", "SessionStart"],
+                input=start_in, env=env, capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(json.loads(res_start.stdout), {})
+
+            hook_in = json.dumps({
+                "workspacePaths": [str(repo)],
+                "conversationId": "c1",
+                "toolCall": {"name": "edit_file", "args": {"TargetFile": str(repo / "app.py")}},
+            })
+            res_hook = subprocess.run(
+                [sys.executable, "-m", "munchkin.cli", "hook", "PostToolUse"],
+                input=hook_in, env=env, capture_output=True, text=True, check=True,
+            )
+            hook_out = json.loads(res_hook.stdout)
+            self.assertEqual(hook_out, {})
+
+            res_st2 = subprocess.run(
+                [sys.executable, "-m", "munchkin.cli", "status", "--repo", str(repo)],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            st2 = json.loads(res_st2.stdout)
+            self.assertTrue(any(s.get("convo_id") == "c1" for s in st2["sessions"]))
 
     def test_commands_and_config_doc_parity_and_no_lowercase_leaks(self):
         cmds_lua = _read("lua/munchkin/commands.lua")

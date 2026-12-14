@@ -508,5 +508,88 @@ store.update_staging(Path(%q), 0, "Updated files", ["tracked.py", "new_mod.py"])
       h.assert_true(vim.api.nvim_win_get_position(win_c)[2] < vim.api.nvim_win_get_position(win_b)[2])
       vim.fn.getcharstr = orig_getchar
     end)
+
+    it("invalidates bucket-tagged drafts on move, clears across repos, and tolerates vim.NIL", function()
+      local repoA = h.mk_tmp_git_repo("board_draft_a")
+      local repoB = h.mk_tmp_git_repo("board_draft_b")
+      cli.run_sync({ "init", "--repo", repoA })
+      cli.run_sync({ "init", "--repo", repoB })
+      cli.run_sync({ "create", "--repo", repoA, "--agent", "agy", "--convo", "ca", "--title", "Move me", "--summary", "S", "--fix", "F" })
+      cli.run_sync({ "create", "--repo", repoB, "--agent", "agy", "--convo", "cb", "--title", "Other repo", "--summary", "S", "--fix", "F" })
+
+      vim.fn.chdir(repoA)
+      local lhsA, rhsA = board.open("issues")
+      h.assert_true(lhsA ~= nil and rhsA ~= nil)
+      board.toggle_box("primary")
+      h.assert_contains(table.concat(vim.api.nvim_buf_get_lines(lhsA, 0, -1, false), "\n"), "[STAGE]")
+
+      -- External move to staged/ drops the stale issues-bucket draft on refresh
+      local py_mv = string.format([[
+import sys; sys.path.insert(0, %q)
+from pathlib import Path
+from munchkin import store
+store.stage_issues(Path(%q), [0], False, lambda *a: {"ok": True, "mode": "headless"}, lambda *a: {"ok": True, "mode": "headless"})
+]], cli.plugin_root() .. "/python", repoA)
+      local mv_out = vim.system({ "python3", "-c", py_mv }, { text = true }):wait()
+      h.assert_eq(mv_out.code, 0)
+      board.refresh()
+      board.switch_tab("staged")
+      local lhs_moved = table.concat(vim.api.nvim_buf_get_lines(lhsA, 0, -1, false), "\n")
+      h.assert_true(lhs_moved:find("[STAGE]", 1, true) == nil and lhs_moved:find("queued", 1, true) == nil, "Moved issue draft must not carry over to new bucket")
+
+      -- Queue in repoA, close board, switch to repoB -> drafts cleared across repos
+      board.toggle_box("primary")
+      h.assert_contains(table.concat(vim.api.nvim_buf_get_lines(lhsA, 0, -1, false), "\n"), "1 queued")
+      board.close()
+      vim.fn.chdir(repoB)
+      cli._clear_root_cache()
+      local lhsB = board.open("issues")
+      local lhsB_txt = table.concat(vim.api.nvim_buf_get_lines(lhsB, 0, -1, false), "\n")
+      h.assert_true(lhsB_txt:find("queued", 1, true) == nil)
+      board.close()
+
+      -- Reopening repoA starts fresh without stale repoA queued state
+      vim.fn.chdir(repoA)
+      cli._clear_root_cache()
+      local lhsA2 = board.open("staged")
+      local lhsA2_txt = table.concat(vim.api.nvim_buf_get_lines(lhsA2, 0, -1, false), "\n")
+      h.assert_true(lhsA2_txt:find("queued", 1, true) == nil)
+      board.close()
+
+      -- vim.NIL fields in status payload render safely without Lua errors
+      h.patch(cli, "run_sync", function(args)
+        if args and args[1] == "status" then
+          local p = {
+            ok = true,
+            initialized = true,
+            paused = false,
+            counts = { issues = 1, staged = 0, fixed = 0 },
+            sessions = { { agent = "agy", convo_id = "c1", run_state = vim.NIL, model = vim.NIL } },
+            issues = {
+              {
+                id = 0,
+                bucket = "issues",
+                title = vim.NIL,
+                summary = vim.NIL,
+                fix = vim.NIL,
+                staging = vim.NIL,
+                staging_comments = vim.NIL,
+                files_touched = vim.NIL,
+                agent = "agy",
+                convo_id = "c1",
+                assignee_agent = vim.NIL,
+                assignee_convo_id = vim.NIL,
+                history = vim.NIL,
+              },
+            },
+          }
+          return true, p, p
+        end
+        return true, { ok = true }, { ok = true }
+      end)
+      local lhs_nil = board.open("issues")
+      h.assert_true(vim.api.nvim_buf_is_valid(lhs_nil))
+      board.close()
+    end)
   end)
 end

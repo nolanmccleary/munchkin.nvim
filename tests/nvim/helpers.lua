@@ -125,6 +125,7 @@ function M.cleanup_case()
   local munchkin = require("munchkin")
   pcall(munchkin.stop_watcher)
   pcall(munchkin.setup, { watch = false })
+  pcall(require("munchkin.cli")._clear_root_cache)
   pcall(vim.fn.chdir, ORIG_CWD)
 
   pcall(vim.cmd, "silent! only!")

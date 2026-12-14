@@ -14,8 +14,10 @@ function M.check()
 
   local py = config.options.python_cmd or "python3"
   if vim.fn.executable(py) == 1 then
-    local res = vim.system({ py, "-c", "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')" }, { text = true }):wait()
-    local ver = vim.trim(res.stdout or "")
+    local ok_sys, res = pcall(function()
+      return vim.system({ py, "-c", "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')" }, { text = true, timeout = 5000 }):wait()
+    end)
+    local ver = (ok_sys and res and vim.trim(res.stdout or "")) or ""
     local maj, min = ver:match("^(%d+)%.(%d+)")
     if maj and min and (tonumber(maj) > 3 or (tonumber(maj) == 3 and tonumber(min) >= 10)) then
       vim.health.ok("Python " .. ver .. " (" .. py .. ")")
@@ -23,7 +25,7 @@ function M.check()
       vim.health.error("Python >= 3.10 required; found " .. (ver ~= "" and ver or "unknown"))
     end
   else
-    vim.health.error("Configured python_cmd not executable: " .. py)
+    vim.health.error("Configured python_cmd not executable: " .. tostring(py))
   end
 
   if vim.fn.executable("agy") == 1 then
@@ -46,15 +48,17 @@ function M.check()
 
   local repo = cli.repo_root()
   local ok, data = cli.run_sync({ "status", "--repo", repo })
-  if ok and type(data) == "table" and data.initialized then
-    local c = data.counts or {}
+  if not ok then
+    vim.health.error("Munchkin CLI status check failed in " .. repo .. ": " .. tostring(type(data) == "table" and (data.error or vim.json.encode(data)) or data))
+  elseif type(data) == "table" and data.initialized then
+    local c = type(data.counts) == "table" and data.counts or {}
     vim.health.ok(string.format(
       "Repo initialized (%s): paused=%s, issues=%d, staged=%d, fixed=%d",
       repo,
-      tostring(data.paused),
-      c.issues or 0,
-      c.staged or 0,
-      c.fixed or 0
+      tostring(data.paused == true),
+      tonumber(c.issues) or 0,
+      tonumber(c.staged) or 0,
+      tonumber(c.fixed) or 0
     ))
   else
     vim.health.info("Munchkin not initialized in " .. repo .. " (run :MunchkinInit)")

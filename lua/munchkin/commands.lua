@@ -52,20 +52,20 @@ end
 
 local function read_session_prefixes(repo_path, include_qualified)
   local st = require("munchkin")._read_json(repo_path .. "/.munchkin/.state.json")
-  if not st then
+  if not st or type(st.sessions) ~= "table" then
     return {}
   end
   local seen, out = {}, {}
-  for _, sess in pairs(st.sessions or {}) do
-    if type(sess) == "table" and sess.convo_id then
-      local pfx = tostring(sess.convo_id):sub(1, 8)
+  for _, sess in pairs(st.sessions) do
+    if type(sess) == "table" and type(sess.convo_id) == "string" then
+      local pfx = sess.convo_id:sub(1, 8)
       if pfx ~= "" then
         if not seen[pfx] then
           seen[pfx] = true
           table.insert(out, pfx)
         end
-        if include_qualified and sess.agent then
-          local q = tostring(sess.agent) .. "/" .. pfx
+        if include_qualified and type(sess.agent) == "string" and sess.agent ~= "" then
+          local q = sess.agent .. "/" .. pfx
           if not seen[q] then
             seen[q] = true
             table.insert(out, q)
@@ -91,10 +91,29 @@ local function read_issue_ids(repo_path)
   return ids
 end
 
+local function find_exact_buf(name)
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_valid(b) and vim.api.nvim_buf_get_name(b) == name then
+      return b
+    end
+  end
+  return nil
+end
+
+local function count_normal_wins()
+  local n = 0
+  for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    local cfg = vim.api.nvim_win_get_config(w)
+    if not (cfg and cfg.relative and cfg.relative ~= "") then
+      n = n + 1
+    end
+  end
+  return n
+end
+
 local function open_diff_scratch(repo_path, iss, diff_lines)
   local title = string.format("munchkin://diff/%d", iss.id)
-  local existing = vim.fn.bufnr(title)
-  local buf = (existing ~= -1 and vim.api.nvim_buf_is_valid(existing)) and existing or nil
+  local buf = find_exact_buf(title)
   if not buf then
     buf = vim.api.nvim_create_buf(false, true)
     vim.bo[buf].buftype = "nofile"
@@ -103,7 +122,9 @@ local function open_diff_scratch(repo_path, iss, diff_lines)
     vim.bo[buf].filetype = "diff"
     pcall(vim.api.nvim_buf_set_name, buf, title)
     vim.keymap.set("n", "q", function()
-      if #vim.api.nvim_list_wins() > 1 then
+      local cfg = vim.api.nvim_win_get_config(0)
+      local is_float = type(cfg) == "table" and cfg.relative ~= nil and cfg.relative ~= ""
+      if is_float or count_normal_wins() > 1 then
         pcall(vim.api.nvim_win_close, 0, true)
       else
         pcall(vim.api.nvim_buf_delete, buf, { force = true })
@@ -122,6 +143,7 @@ local function open_diff_scratch(repo_path, iss, diff_lines)
     windows.open_rhs_vsplit(buf)
   end
   vim.b[buf].munchkin_diff_repo = repo_path
+  vim.b[buf].munchkin_repo = repo_path
   return buf
 end
 
@@ -198,13 +220,16 @@ function M.register()
   end
 
   vim.api.nvim_create_user_command("MunchkinInit", function()
-    local ok, data = cli.run_sync({ "init", "--repo", repo() })
+    cli._clear_root_cache()
+    local r = repo()
+    local ok, data = cli.run_sync({ "init", "--repo", r })
     if not ok then
       notify(data, vim.log.levels.ERROR)
       return
     end
+    cli._clear_root_cache()
     notify("initialized in " .. data.munchkin_dir)
-    require("munchkin").ensure_watcher(repo())
+    require("munchkin").ensure_watcher(r)
   end, { nargs = 0 })
 
   vim.api.nvim_create_user_command("MunchkinRestart", function(opts)
@@ -217,13 +242,21 @@ function M.register()
     if not data then
       return
     end
+    cli._stop_worker()
     require("munchkin").ensure_watcher(r)
     pcall(function() require("munchkin.board")._on_fs_change() end)
-    local n = #(data.signaled_pids or {})
+    local n = type(data.signaled_pids) == "table" and #data.signaled_pids or 0
+    local u = type(data.untracked_pids) == "table" and #data.untracked_pids or 0
     local msg = string.format("restarted (%s, seq=%s, signaled=%d MCP %s)", tostring(data.mode or "reload"), tostring(data.reload_seq or 1), n, n == 1 and "process" or "processes")
-    local u = #(data.untracked_pids or {})
+    if opts.bang and n > 0 then
+      msg = msg .. " — hard-stopped via SIGTERM; restart active agy session(s) to reconnect munchkin_munchkin"
+      notify(msg, vim.log.levels.WARN)
+      return
+    end
     if not opts.bang and u > 0 then
-      msg = msg .. string.format("; found %d untracked MCP %s — run :MunchkinRestart! to hard-stop", u, u == 1 and "process" or "processes")
+      msg = msg .. string.format("; found %d legacy untracked MCP %s — restart agy cleanly (do NOT run :MunchkinRestart! during a live agy session)", u, u == 1 and "process" or "processes")
+      notify(msg, vim.log.levels.WARN)
+      return
     end
     notify(msg)
   end, { nargs = 0, bang = true })
@@ -243,6 +276,7 @@ function M.register()
       return
     end
     require("munchkin").stop_watcher()
+    cli._clear_root_cache()
     notify("cleared environment cleanly")
   end, { nargs = 0, bang = true })
 
@@ -337,6 +371,47 @@ function M.register()
     require("munchkin.issue").open()
   end, { nargs = 0 })
 
+  vim.api.nvim_create_user_command("MunchkinInterrogate", function(opts)
+    local raw = opts.fargs and opts.fargs[1] or nil
+    if not raw or raw == "" then
+      require("munchkin.interrogate").open(nil)
+      return
+    end
+    if not tostring(raw):match("^%d+$") then
+      notify("Invalid issue ID '" .. tostring(raw) .. "': expected integer.", vim.log.levels.ERROR)
+      return
+    end
+    require("munchkin.interrogate").open(tonumber(raw))
+  end, {
+    nargs = "?",
+    complete = function(arg_lead) return filter_prefix(read_issue_ids(repo()), arg_lead) end,
+  })
+
+  vim.api.nvim_create_user_command("MunchkinAssess", function(opts)
+    local interactive = false
+    local target = nil
+    for _, tok in ipairs(opts.fargs or {}) do
+      if tok == "-i" then
+        interactive = true
+      elseif not target then
+        target = (tok == "%") and vim.api.nvim_buf_get_name(0) or tok
+      else
+        notify("Usage: :MunchkinAssess [-i] [path]", vim.log.levels.ERROR)
+        return
+      end
+    end
+    require("munchkin.assess").open(target, { interactive = true, run_now = not interactive })
+  end, {
+    nargs = "*",
+    complete = function(arg_lead)
+      local matches = { "-i" }
+      for _, p in ipairs(vim.fn.getcompletion(arg_lead, "file")) do
+        table.insert(matches, p)
+      end
+      return filter_prefix(matches, arg_lead)
+    end,
+  })
+
   vim.api.nvim_create_user_command("MunchkinDiff", function(opts)
     local id_str = (opts.fargs and opts.fargs[1]) or infer_buffer_issue_id()
     if not id_str or id_str == "" then
@@ -364,30 +439,75 @@ function M.register()
       notify("Issue #" .. tostring(id_str) .. " not found.", vim.log.levels.ERROR)
       return
     end
-    local files = target_iss.files_touched or {}
+    local files = type(target_iss.files_touched) == "table" and target_iss.files_touched or {}
     if #files == 0 then
       notify(string.format("Issue #%d has no files_touched recorded yet.", target_iss.id))
       return
     end
+    if vim.fn.executable("git") ~= 1 then
+      notify("git executable not found in PATH.", vim.log.levels.ERROR)
+      return
+    end
 
-    local diff_cmd = { "git", "-C", r, "diff", "--" }
-    vim.list_extend(diff_cmd, files)
-    local d_res = vim.system(diff_cmd, { text = true }):wait()
-    local diff_lines = (d_res.stdout and vim.trim(d_res.stdout) ~= "") and vim.split(d_res.stdout, "\n", { plain = true }) or {}
+    local function run_git(git_args)
+      local full_cmd = { "git", "-C", r, "-c", "core.quotepath=false" }
+      vim.list_extend(full_cmd, git_args)
+      local ok_g, res = pcall(function()
+        return vim.system(full_cmd, { text = true, timeout = 5000 }):wait()
+      end)
+      return ok_g and res or nil
+    end
 
-    local u_cmd = { "git", "-C", r, "ls-files", "--others", "--exclude-standard", "--" }
+    local diff_lines = {}
+    local head_cmd = { "diff", "HEAD", "--" }
+    vim.list_extend(head_cmd, files)
+    local d_res = run_git(head_cmd)
+    if d_res and d_res.code == 0 then
+      if d_res.stdout and vim.trim(d_res.stdout) ~= "" then
+        diff_lines = vim.split(d_res.stdout, "\n", { plain = true })
+      end
+    else
+      -- Unborn HEAD or git diff HEAD error: collect staged + unstaged separately
+      local c_cmd = { "diff", "--cached", "--" }
+      vim.list_extend(c_cmd, files)
+      local c_res = run_git(c_cmd)
+      if c_res and c_res.code == 0 and c_res.stdout and vim.trim(c_res.stdout) ~= "" then
+        vim.list_extend(diff_lines, vim.split(c_res.stdout, "\n", { plain = true }))
+      end
+      local w_cmd = { "diff", "--" }
+      vim.list_extend(w_cmd, files)
+      local w_res = run_git(w_cmd)
+      if w_res and w_res.code == 0 and w_res.stdout and vim.trim(w_res.stdout) ~= "" then
+        vim.list_extend(diff_lines, vim.split(w_res.stdout, "\n", { plain = true }))
+      end
+    end
+
+    local u_cmd = { "ls-files", "--others", "--exclude-standard", "--" }
     vim.list_extend(u_cmd, files)
-    local u_res = vim.system(u_cmd, { text = true }):wait()
-    if u_res.code == 0 and u_res.stdout and vim.trim(u_res.stdout) ~= "" then
+    local u_res = run_git(u_cmd)
+    if u_res and u_res.code == 0 and u_res.stdout and vim.trim(u_res.stdout) ~= "" then
       for _, rel in ipairs(vim.split(vim.trim(u_res.stdout), "\n", { trimempty = true })) do
         local full = r .. "/" .. rel
-        if vim.uv.fs_stat(full) then
-          local f_lines = vim.fn.readfile(full)
-          table.insert(diff_lines, "--- /dev/null")
-          table.insert(diff_lines, "+++ b/" .. rel .. " (new untracked file)")
-          table.insert(diff_lines, string.format("@@ -0,0 +1,%d @@", #f_lines))
-          for _, fl in ipairs(f_lines) do
-            table.insert(diff_lines, "+" .. fl)
+        local st = vim.uv.fs_stat(full)
+        if st and st.type == "file" then
+          local fd = vim.uv.fs_open(full, "r", 438)
+          local raw = fd and vim.uv.fs_read(fd, math.min(st.size or 0, 524288), 0) or nil
+          if fd then vim.uv.fs_close(fd) end
+          if raw and raw:find("\0", 1, true) then
+            table.insert(diff_lines, "Binary untracked file " .. rel .. " differs")
+          elseif raw then
+            local f_lines = vim.split(raw, "\n", { plain = true })
+            if #f_lines > 0 and f_lines[#f_lines] == "" then
+              table.remove(f_lines, #f_lines)
+            end
+            table.insert(diff_lines, "--- /dev/null")
+            table.insert(diff_lines, "+++ b/" .. rel .. " (new untracked file)")
+            table.insert(diff_lines, string.format("@@ -0,0 +1,%d @@", #f_lines))
+            for _, fl in ipairs(f_lines) do
+              table.insert(diff_lines, "+" .. fl)
+            end
+          else
+            table.insert(diff_lines, "Unreadable untracked file " .. rel)
           end
         end
       end

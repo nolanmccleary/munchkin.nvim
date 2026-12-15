@@ -28,10 +28,20 @@ function M.check()
     vim.health.error("Configured python_cmd not executable: " .. tostring(py))
   end
 
-  if vim.fn.executable("agy") == 1 then
+  local has_agy = vim.fn.executable("agy") == 1
+  local has_claude = vim.fn.executable("claude") == 1
+  if has_agy then
     vim.health.ok("Antigravity CLI (agy) found in PATH")
-  else
-    vim.health.warn("Antigravity CLI (agy) not found in PATH (headless dispatch unavailable)")
+  elseif has_claude then
+    vim.health.info("Antigravity CLI (agy) not found in PATH (optional; Claude Code available)")
+  end
+  if has_claude then
+    vim.health.ok("Claude Code CLI (claude) found in PATH")
+  elseif has_agy then
+    vim.health.info("Claude Code CLI (claude) not found in PATH (optional; agy available)")
+  end
+  if not has_agy and not has_claude then
+    vim.health.warn("Neither Antigravity (agy) nor Claude Code (claude) CLI found in PATH (headless dispatch unavailable)")
   end
 
   local adapters = {}

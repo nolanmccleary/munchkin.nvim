@@ -583,6 +583,78 @@ class TestStoreLifecycle(unittest.TestCase):
         self.assertIn("munchkin_get_issue", prompts[-1])
         self.assertIn("responder_convo_id='c-p2'", prompts[-1])
 
+    def test_claude_plugin_merge_idempotency_and_surgical_clear(self):
+        rules_p = self.repo / ".claude" / "rules" / "munchkin.md"
+        settings_p = self.repo / ".claude" / "settings.local.json"
+        mcp_p = self.repo / ".mcp.json"
+        self.assertTrue(rules_p.is_file())
+        self.assertTrue(settings_p.is_file())
+        self.assertTrue(mcp_p.is_file())
+
+        exclude = (self.repo / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+        self.assertIn(".claude/rules/munchkin.md", exclude)
+        self.assertIn(".claude/settings.local.json", exclude)
+        self.assertIn(".mcp.json", exclude)
+
+        # Preserve existing user .mcp.json servers & user .claude/settings.local.json hooks/keys
+        mcp_doc = json.loads(mcp_p.read_text(encoding="utf-8"))
+        mcp_doc["customMeta"] = True
+        mcp_doc["mcpServers"]["other"] = {"command": "echo", "args": ["hi"]}
+        mcp_p.write_text(json.dumps(mcp_doc, indent=2), encoding="utf-8")
+
+        st_doc = json.loads(settings_p.read_text(encoding="utf-8"))
+        st_doc["enabledMcpjsonServers"] = ["other", "munchkin"]
+        st_doc["customFlag"] = "keep"
+        st_doc["hooks"]["PreToolUse"].insert(0, {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo user-hook"}]})
+        settings_p.write_text(json.dumps(st_doc, indent=2), encoding="utf-8")
+
+        # Idempotent re-init/restart preserves user entries and avoids duplicating Munchkin hooks
+        store.restart_env(self.repo, self.munchkin_root)
+        mcp_after_restart = json.loads(mcp_p.read_text(encoding="utf-8"))
+        self.assertTrue(mcp_after_restart["customMeta"])
+        self.assertIn("other", mcp_after_restart["mcpServers"])
+        self.assertIn("munchkin", mcp_after_restart["mcpServers"])
+
+        st_after_restart = json.loads(settings_p.read_text(encoding="utf-8"))
+        self.assertEqual(st_after_restart["customFlag"], "keep")
+        self.assertIn("other", st_after_restart["enabledMcpjsonServers"])
+        self.assertEqual(st_after_restart["enabledMcpjsonServers"].count("munchkin"), 1)
+        pre_entries = st_after_restart["hooks"]["PreToolUse"]
+        munchkin_pre = [
+            h
+            for g in pre_entries
+            for h in g.get("hooks", [])
+            if plugin_gen.CLAUDE_HOOK_MARKER in h.get("command", "")
+        ]
+        user_pre = [g for g in pre_entries if g.get("matcher") == "Bash"]
+        self.assertEqual(len(munchkin_pre), 1)
+        self.assertEqual(len(user_pre), 1)
+
+        # Surgical clear removes only Munchkin entries while keeping user config
+        store.clear_env(self.repo)
+        self.assertFalse(rules_p.exists())
+        mcp_cleared = json.loads(mcp_p.read_text(encoding="utf-8"))
+        self.assertNotIn("munchkin", mcp_cleared["mcpServers"])
+        self.assertIn("other", mcp_cleared["mcpServers"])
+        st_cleared = json.loads(settings_p.read_text(encoding="utf-8"))
+        self.assertEqual(st_cleared["enabledMcpjsonServers"], ["other"])
+        self.assertNotIn("Stop", st_cleared["hooks"])
+        self.assertEqual(len(st_cleared["hooks"]["PreToolUse"]), 1)
+        self.assertEqual(st_cleared["hooks"]["PreToolUse"][0]["matcher"], "Bash")
+
+        # Empty .mcp.json and .claude/settings.local.json are unlinked on clear_env; tracked .mcp.json stays unexcluded
+        mcp_p.unlink()
+        settings_p.unlink()
+        store.init_env(self.repo, self.munchkin_root)
+        subprocess.run(["git", "-C", str(self.repo), "add", "-f", ".mcp.json"], check=True, capture_output=True)
+        plugin_gen.add_git_excludes(self.repo)
+        excl_tracked = (self.repo / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+        self.assertNotIn(".mcp.json", excl_tracked)
+        store.clear_env(self.repo)
+        self.assertFalse(mcp_p.exists())
+        self.assertFalse(settings_p.exists())
+        self.assertFalse((self.repo / ".claude").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

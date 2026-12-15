@@ -13,14 +13,17 @@ CONTENTS                                                   *munchkin-contents*
 1. INTRODUCTION                                               *munchkin-intro*
 
 Munchkin coordinates structured issue YAMLs under `.munchkin/` between Neovim
-and local AI coding agents (starting with Antigravity `agy`).
+and local AI coding agents (Antigravity `agy` and Claude Code `claude`).
 
 ==============================================================================
 2. COMMANDS                                                *munchkin-commands*
 
                                                                *:MunchkinInit*
-:MunchkinInit           Initialize `.munchkin/`, `.agents/plugins/munchkin/`,
-                        and local-only `.git/info/exclude` entries.
+:MunchkinInit           Initialize `.munchkin/`, agent plugin/hook bundles
+                        (`.agents/plugins/munchkin/` for `agy`, plus
+                        `.mcp.json`, `.claude/rules/munchkin.md`, and
+                        `.claude/settings.local.json` for `claude`), and
+                        local-only `.git/info/exclude` entries.
 
                                                               *:MunchkinStage*
 :MunchkinStage [-all | {id}...]
@@ -59,11 +62,12 @@ and local AI coding agents (starting with Antigravity `agy`).
 :MunchkinClear[!]       Destroy `.munchkin/` and plugin artifacts cleanly.
 
                                                             *:MunchkinRestart*
-:MunchkinRestart[!]     Refresh `.agents/plugins/munchkin/` (when changed),
+:MunchkinRestart[!]     Refresh agent plugin bundles (when changed),
                         hot-reload any running MCP server(s) in-place (servers
                         also auto-reload on source edits), and restart the
                         Neovim filesystem watcher. Only use `!` (`SIGTERM`)
-                        to clean up orphaned processes (never during live `agy`).
+                        to clean up orphaned processes (never during a live
+                        agent session).
 
                                                              *:MunchkinStatus*
 :MunchkinStatus         Display initialization state, counts, and sessions.
@@ -122,7 +126,7 @@ Pass options to `require("munchkin").setup(opts)`:
   `auto_init`                 (boolean, default `false`): Auto-init on startup.
   `watch`                     (boolean, default `true`): Watch `.munchkin/`.
   `headless_skip_permissions` (boolean, default `false`): Allow commands in
-                              headless `agy` runs while hooks stay active.
+                              headless `agy` / `claude` runs while hooks stay active.
   `color_pending`             (string, default `"#6366f1"`): Pending color.
   `color_staged`              (string, default `"#14b8a6"`): Staged color.
   `color_fixed`               (string, default `"#22c55e"`): Fixed color.
@@ -150,8 +154,10 @@ Local stdio MCP tools exposed to agents:
   - `munchkin_interrogate_finish`
   - `munchkin_record_assessment`
 
-Antigravity (`agy`) hook events enforced via `hooks.json`:
+Hook events enforced via `.agents/plugins/munchkin/hooks.json` (`agy`) and
+`.claude/settings.local.json` (`claude`, using `UserPromptSubmit`):
   - `SessionStart`
+  - `UserPromptSubmit`
   - `PreToolUse`
   - `PostToolUse`
   - `PreInvocation`
@@ -160,7 +166,7 @@ Antigravity (`agy`) hook events enforced via `hooks.json`:
 ==============================================================================
 5. HEALTH CHECK                                              *munchkin-health*
 
-Run `:checkhealth munchkin` to verify Neovim, Python >= 3.10, `agy`, terminal
-adapters (`tmux`, `kitten`, `wezterm`), and `.munchkin/` status.
+Run `:checkhealth munchkin` to verify Neovim, Python >= 3.10, `agy`/`claude`,
+terminal adapters (`tmux`, `kitten`, `wezterm`), and `.munchkin/` status.
 
 vim:tw=78:ts=8:ft=help:norl:

@@ -249,12 +249,12 @@ function M.register()
     local u = type(data.untracked_pids) == "table" and #data.untracked_pids or 0
     local msg = string.format("restarted (%s, seq=%s, signaled=%d MCP %s)", tostring(data.mode or "reload"), tostring(data.reload_seq or 1), n, n == 1 and "process" or "processes")
     if opts.bang and n > 0 then
-      msg = msg .. " — hard-stopped via SIGTERM; restart active agy session(s) to reconnect munchkin_munchkin"
+      msg = msg .. " — hard-stopped via SIGTERM; restart active agent session(s) to reconnect munchkin"
       notify(msg, vim.log.levels.WARN)
       return
     end
     if not opts.bang and u > 0 then
-      msg = msg .. string.format("; found %d legacy untracked MCP %s — restart agy cleanly (do NOT run :MunchkinRestart! during a live agy session)", u, u == 1 and "process" or "processes")
+      msg = msg .. string.format("; found %d legacy untracked MCP %s — restart your agent session cleanly (do NOT run :MunchkinRestart! during a live session)", u, u == 1 and "process" or "processes")
       notify(msg, vim.log.levels.WARN)
       return
     end

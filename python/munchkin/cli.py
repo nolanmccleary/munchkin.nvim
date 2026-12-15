@@ -142,7 +142,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_assess.add_argument("--convo", default=None)
     p_assess.add_argument("--payload", default=None)
 
-    add("hook", repo=False).add_argument("event")
+    p_hook = add("hook", repo=False)
+    p_hook.add_argument("--agent", choices=("agy", "claude"), default=None)
+    p_hook.add_argument("event")
     add("mcp")
     return parser
 
@@ -370,11 +372,15 @@ def main(argv: list[str] | None = None) -> int:
             hook_payload = json.loads(raw) if raw else {}
         except Exception:
             hook_payload = {}
+        payload_dict = hook_payload if isinstance(hook_payload, dict) else {}
         try:
-            resp = hooks.handle_hook(args.event, hook_payload if isinstance(hook_payload, dict) else {})
+            resp = hooks.handle_hook(args.event, payload_dict, agent=args.agent)
         except Exception as exc:
             sys.stderr.write(f"munchkin hook {args.event} error: {exc}\n")
-            resp = {"decision": "allow"}
+            is_claude = args.agent == "claude" or any(
+                k in payload_dict for k in ("session_id", "tool_name", "hook_event_name")
+            )
+            resp = {} if is_claude else {"decision": "allow"}
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
         return 0

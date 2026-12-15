@@ -705,6 +705,16 @@ class TestMCPServerSubprocess(unittest.TestCase):
             )
         self.assertTrue(reply_missing["result"]["isError"])
 
+    def test_resolve_caller_claude_env_and_session(self):
+        store.register_session(self.repo, "claude", "cl-sess-1", terminal="tmux", window_id="%5", run_state="idle")
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "", "CLAUDE_SESSION_ID": "cl-sess-1"}, clear=False):
+            ag, cid = mcp_server._resolve_caller(self.repo, {})
+        self.assertEqual((ag, cid), ("claude", "cl-sess-1"))
+
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "", "CLAUDE_SESSION_ID": ""}, clear=False):
+            ag2, cid2 = mcp_server._resolve_caller(self.repo, {})
+        self.assertEqual((ag2, cid2), ("claude", "cl-sess-1"))
+
 
 if __name__ == "__main__":
     unittest.main()

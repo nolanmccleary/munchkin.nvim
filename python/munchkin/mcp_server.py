@@ -274,11 +274,10 @@ def _resolve_caller(
     *,
     allow_issue_fallback: bool = True,
 ) -> tuple[str, str]:
-    raw_agent = args.get(agent_key)
-    agent = _validate_opt_seg(raw_agent, agent_key) or "agy"
+    explicit_agent = _validate_opt_seg(args.get(agent_key), agent_key)
     explicit_convo = _validate_opt_seg(args.get(convo_key), convo_key)
     if explicit_convo:
-        return agent, explicit_convo
+        return explicit_agent or "agy", explicit_convo
 
     sessions: list[dict[str, Any]] = []
     if store.is_initialized(repo_root):
@@ -288,21 +287,31 @@ def _resolve_caller(
             if isinstance(s, dict) and s.get("convo_id")
         ]
 
-    env_convo = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
-    if env_convo:
-        known_ids = {str(s.get("convo_id", "")) for s in sessions}
-        if not known_ids or env_convo in known_ids:
-            return agent, store._validate_id_segment(str(env_convo), convo_key)
+    for env_var, default_agent in (("ANTIGRAVITY_CONVERSATION_ID", "agy"), ("CLAUDE_SESSION_ID", "claude")):
+        env_convo = os.environ.get(env_var)
+        if env_convo:
+            matching = [s for s in sessions if str(s.get("convo_id", "")) == env_convo]
+            if not sessions or matching:
+                sess_agent = str(matching[0].get("agent") or "") if matching else ""
+                resolved_agent = explicit_agent or sess_agent or default_agent
+                return (
+                    store._validate_id_segment(resolved_agent, agent_key),
+                    store._validate_id_segment(str(env_convo), convo_key),
+                )
 
     if allow_issue_fallback and issue_id is not None:
         with suppress(store.MunchkinError):
             rec = store.get_issue(repo_root, store._parse_int_id(issue_id, "issue_id"))
-            return store._validate_id_segment(rec.agent, agent_key), store._validate_id_segment(rec.convo_id, convo_key)
+            return (
+                store._validate_id_segment(explicit_agent or rec.agent, agent_key),
+                store._validate_id_segment(rec.convo_id, convo_key),
+            )
     if sessions:
-        sessions.sort(key=lambda s: float(s.get("updated_at") or 0.0), reverse=True)
+        pool = [s for s in sessions if not explicit_agent or s.get("agent") == explicit_agent] or sessions
+        pool.sort(key=lambda s: float(s.get("updated_at") or 0.0), reverse=True)
         return (
-            store._validate_id_segment(str(sessions[0].get("agent") or "agy"), agent_key),
-            store._validate_id_segment(str(sessions[0]["convo_id"]), convo_key),
+            store._validate_id_segment(str(explicit_agent or pool[0].get("agent") or "agy"), agent_key),
+            store._validate_id_segment(str(pool[0]["convo_id"]), convo_key),
         )
     raise store.MunchkinError("Could not determine conversation ID; pass convo_id explicitly.")
 
@@ -463,7 +472,7 @@ def _handle_log_reply(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _handle_interrogate_ask(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
-    agent = _validate_opt_seg(args.get("agent"), "agent") or "agy"
+    agent = _validate_opt_seg(args.get("agent"), "agent") or ""
     convo_id = _validate_opt_seg(args.get("convo_id"), "convo_id") or ""
     obs = args.get("obsolete_intent_id")
     res = store.interrogate_ask(
@@ -486,7 +495,7 @@ def _handle_interrogate_ask(repo_root: Path, args: dict[str, Any]) -> dict[str, 
 
 
 def _handle_interrogate_finish(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
-    agent = _validate_opt_seg(args.get("agent"), "agent") or "agy"
+    agent = _validate_opt_seg(args.get("agent"), "agent") or ""
     convo_id = _validate_opt_seg(args.get("convo_id"), "convo_id") or ""
     for field in ("add_intents", "update_intents", "discard_intents"):
         if args.get(field) is not None and not isinstance(args[field], list):

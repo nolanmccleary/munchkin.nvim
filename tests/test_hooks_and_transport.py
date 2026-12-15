@@ -621,6 +621,127 @@ class TestHooksAndTransport(unittest.TestCase):
         self.assertNotIn(".munchkin/", sys_msg)
         self.assertIn("munchkin_get_issue", sys_msg)
 
+    def test_claude_hooks_and_headless_dispatch(self):
+        base = {"session_id": "cl-1", "cwd": str(self.repo), "hook_event_name": "SessionStart"}
+        self.assertEqual(hooks.handle_hook("SessionStart", base, agent="claude"), {})
+        sess = store.read_state(self.repo)["sessions"]["claude:cl-1"]
+        self.assertEqual(sess["agent"], "claude")
+        self.assertEqual(sess["run_state"], "idle")
+
+        # UserPromptSubmit injects queued consult replies via hookSpecificOutput.additionalContext
+        store.register_session(self.repo, "claude", "cl-1", terminal="tmux", window_id="%11", run_state="running")
+        store.register_session(self.repo, "agy", "ag-2", terminal="tmux", window_id="%12", run_state="idle")
+        rec_c = store.create_issue(self.repo, "claude", "cl-1", "Claude bug", "Sum", "Fix")
+        store.reply_consult(self.repo, rec_c.id, "agy", "ag-2", "claude", "cl-1", "Check edge case", lambda *a: {"ok": True, "mode": "tmux"}, lambda *a: {"ok": True})
+        ups = hooks.handle_hook("UserPromptSubmit", {"session_id": "cl-1", "cwd": str(self.repo), "prompt": "hi"}, agent="claude")
+        self.assertEqual(ups["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit")
+        self.assertIn("Check edge case", ups["hookSpecificOutput"]["additionalContext"])
+
+        # PreToolUse when staged/ is empty: Edit/Write/NotebookEdit denied, protected paths denied, read-only Bash -> {}
+        res_edit = hooks.handle_hook(
+            "PreToolUse",
+            {"session_id": "cl-1", "cwd": str(self.repo), "tool_name": "Edit", "tool_input": {"file_path": str(self.repo / "app.py")}},
+            agent="claude",
+        )
+        self.assertEqual(res_edit["hookSpecificOutput"]["permissionDecision"], "deny")
+
+        res_nb = hooks.handle_hook(
+            "PreToolUse",
+            {"session_id": "cl-1", "cwd": str(self.repo), "tool_name": "NotebookEdit", "tool_input": {"notebook_path": str(self.repo / ".claude" / "rules" / "munchkin.md")}},
+            agent="claude",
+        )
+        self.assertEqual(res_nb["hookSpecificOutput"]["permissionDecision"], "deny")
+
+        res_ro = hooks.handle_hook(
+            "PreToolUse",
+            {"session_id": "cl-1", "cwd": str(self.repo), "tool_name": "Bash", "tool_input": {"command": "git status"}},
+            agent="claude",
+        )
+        self.assertEqual(res_ro, {})
+
+        res_mut = hooks.handle_hook(
+            "PreToolUse",
+            {"session_id": "cl-1", "cwd": str(self.repo), "tool_name": "Bash", "tool_input": {"command": "pytest -q"}},
+            agent="claude",
+        )
+        self.assertEqual(res_mut["hookSpecificOutput"]["permissionDecision"], "ask")
+
+        # Direct Claude MCP tool injects agent/convo_id via updatedInput and gates mark_fixed/drop_issue/ask_agent
+        res_mcp = hooks.handle_hook(
+            "PreToolUse",
+            {"session_id": "cl-1", "cwd": str(self.repo), "tool_name": "mcp__munchkin__munchkin_log_reply", "tool_input": {"issue_id": 0, "message": "Hi"}},
+            agent="claude",
+        )
+        self.assertEqual(res_mcp["hookSpecificOutput"]["permissionDecision"], "allow")
+        self.assertEqual(res_mcp["hookSpecificOutput"]["updatedInput"]["agent"], "claude")
+        self.assertEqual(res_mcp["hookSpecificOutput"]["updatedInput"]["convo_id"], "cl-1")
+
+        res_gate = hooks.handle_hook(
+            "PreToolUse",
+            {"session_id": "cl-1", "cwd": str(self.repo), "tool_name": "mcp__munchkin__munchkin_mark_fixed", "tool_input": {"issue_id": 0}},
+            agent="claude",
+        )
+        self.assertEqual(res_gate["hookSpecificOutput"]["permissionDecision"], "ask")
+        with mock.patch.dict(os.environ, {"MUNCHKIN_HEADLESS": "1"}):
+            res_gate_hl = hooks.handle_hook(
+                "PreToolUse",
+                {"session_id": "cl-1", "cwd": str(self.repo), "tool_name": "mcp__munchkin__munchkin_mark_fixed", "tool_input": {"issue_id": 0}},
+                agent="claude",
+            )
+        self.assertEqual(res_gate_hl["hookSpecificOutput"]["permissionDecision"], "deny")
+
+        # Staging unlocks Edit/Write/MultiEdit -> pass-through {} (not allow!), PostToolUse records files_touched
+        store.stage_issues(self.repo, [rec_c.id], False, lambda *a: {"ok": True, "mode": "headless"}, lambda *a: {"ok": True})
+        res_unlocked = hooks.handle_hook(
+            "PreToolUse",
+            {"session_id": "cl-1", "cwd": str(self.repo), "tool_name": "MultiEdit", "tool_input": {"file_path": str(self.repo / "main.py")}},
+            agent="claude",
+        )
+        self.assertEqual(res_unlocked, {})
+
+        # Subagent PostToolUse (agent_id present) records files_touched without clobbering parent PID/run_state
+        with mock.patch("munchkin.transport.detect_terminal_env", return_value={"terminal": "tmux", "window_id": "%99"}):
+            hooks.handle_hook(
+                "PostToolUse",
+                {"session_id": "cl-1", "agent_id": "sub-1", "cwd": str(self.repo), "tool_name": "Write", "tool_input": {"file_path": str(self.repo / "main.py")}},
+                agent="claude",
+            )
+        self.assertIn("main.py", store.get_issue(self.repo, rec_c.id).data["files_touched"])
+        self.assertNotEqual(store.read_state(self.repo)["sessions"]["claude:cl-1"].get("window_id"), "%99")
+
+        # Stop blocks with Claude schema until pending_updates cleared (and respects run_in_background)
+        res_stop = hooks.handle_hook("Stop", {"session_id": "cl-1", "cwd": str(self.repo), "stop_hook_active": False}, agent="claude")
+        self.assertEqual(res_stop["decision"], "block")
+        self.assertIn("munchkin_update_staging", res_stop["reason"])
+
+        hooks.handle_hook(
+            "PostToolUse",
+            {"session_id": "cl-1", "cwd": str(self.repo), "tool_name": "Bash", "tool_input": {"command": "sleep 5", "run_in_background": True}},
+            agent="claude",
+        )
+        self.assertEqual(hooks.handle_hook("Stop", {"session_id": "cl-1", "cwd": str(self.repo)}, agent="claude"), {})
+
+        # Headless preflight & dispatch for claude strips CLAUDECODE env and passes --resume / -- / prompt
+        pf_cl = transport.preflight_target(self.repo, "claude", "cl-headless", {"sessions": {}})
+        self.assertTrue(pf_cl["ok"])
+        self.assertEqual(pf_cl["mode"], "headless")
+        with mock.patch.dict(os.environ, {"CLAUDECODE": "1", "CLAUDE_SESSION_ID": "stale", "MUNCHKIN_HEADLESS_SKIP_PERMISSIONS": "1"}), mock.patch(
+            "munchkin.transport.subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout="Done", stderr="")
+        ) as mrun:
+            dp_cl = transport.dispatch_target(self.repo, "claude", "cl-headless", "-leading dash prompt", pf_cl, [])
+        self.assertTrue(dp_cl["ok"])
+        cmd_called = mrun.call_args.args[0]
+        env_called = mrun.call_args.kwargs["env"]
+        self.assertEqual(cmd_called[0], "claude")
+        self.assertIn("--resume", cmd_called)
+        self.assertIn("--permission-mode", cmd_called)
+        self.assertIn("acceptEdits", cmd_called)
+        self.assertIn("--dangerously-skip-permissions", cmd_called)
+        self.assertEqual(cmd_called[-2:], ["--", "-leading dash prompt"])
+        self.assertNotIn("CLAUDECODE", env_called)
+        self.assertNotIn("CLAUDE_SESSION_ID", env_called)
+        self.assertEqual(env_called["MUNCHKIN_HEADLESS"], "1")
+
 
 if __name__ == "__main__":
     unittest.main()

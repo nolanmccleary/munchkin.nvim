@@ -24,6 +24,7 @@ AGENT_PROC_NAMES = {
     "claude": ("claude",),
     "codex": ("codex",),
 }
+SUPPORTED_HEADLESS_AGENTS = frozenset({"agy", "claude"})
 
 _HEADLESS_ALLOW_TOOLS = (
     "create_issue",
@@ -469,6 +470,38 @@ def _is_headless_busy(repo_root: Path, agent: str, convo_id: str) -> bool:
                 os.close(fd)
 
 
+def _build_headless_cmd(agent: str, convo_id: str, prompt: str) -> list[str]:
+    """Construct headless CLI invocation for supported agents (`agy`, `claude`)."""
+    skip_perms = os.environ.get("MUNCHKIN_HEADLESS_SKIP_PERMISSIONS") == "1"
+    if agent == "claude":
+        claude_settings = json.dumps({
+            "permissions": {"allow": [f"mcp__munchkin__munchkin_{t}" for t in _HEADLESS_ALLOW_TOOLS]},
+            "enabledMcpjsonServers": ["munchkin"],
+        })
+        cmd = [
+            "claude",
+            "--resume",
+            convo_id,
+            "-p",
+            "--permission-mode",
+            "acceptEdits",
+            "--settings",
+            claude_settings,
+            "--output-format",
+            "text",
+        ]
+        if skip_perms:
+            cmd.append("--dangerously-skip-permissions")
+        cmd.extend(["--", prompt])
+        return cmd
+
+    headless_settings = json.dumps({"permissions": {"allow": [f"mcp(munchkin_munchkin/munchkin_{t})" for t in _HEADLESS_ALLOW_TOOLS]}})
+    cmd = ["agy", "--resume", convo_id, "-p", prompt, "--mode", "accept-edits", "--settings", headless_settings, "--output-format", "text"]
+    if skip_perms:
+        cmd.append("--dangerously-skip-permissions")
+    return cmd
+
+
 def preflight_target(
     repo_root: Path,
     agent: str,
@@ -504,8 +537,9 @@ def preflight_target(
             ),
         }
 
-    if agent != "agy":
-        return {"ok": False, "error": f"Headless dispatch is currently implemented for 'agy' only (got '{agent}')."}
+    if agent not in SUPPORTED_HEADLESS_AGENTS:
+        supported = ", ".join(sorted(SUPPORTED_HEADLESS_AGENTS))
+        return {"ok": False, "error": f"Headless dispatch is supported for ({supported}) only (got '{agent}')."}
     if _is_headless_busy(repo_root, agent, convo_id):
         return {"ok": False, "error": f"Headless dispatch already active for {agent}/{convo_id}."}
     return {"ok": True, "mode": "headless"}
@@ -519,7 +553,7 @@ def dispatch_target(
     preflight: dict[str, Any],
     records: list[IssueRecord],
 ) -> dict[str, Any]:
-    """Execute live PTY kick or headless `agy --resume` dispatch."""
+    """Execute live PTY kick or headless `--resume` dispatch (`agy` / `claude`)."""
     del records
     mode = preflight.get("mode")
     if mode == "live":
@@ -529,7 +563,7 @@ def dispatch_target(
 
     if mode != "headless":
         return {"ok": False, "error": f"Invalid dispatch mode: {mode}"}
-    if agent != "agy":
+    if agent not in SUPPORTED_HEADLESS_AGENTS:
         return {"ok": False, "error": f"Unsupported headless agent: {agent}"}
 
     logs_dir = munchkin_dir(repo_root) / ".logs"
@@ -544,30 +578,26 @@ def dispatch_target(
         except BlockingIOError:
             return {"ok": False, "mode": "headless", "error": f"Headless dispatch already running for {agent}/{convo_id}."}
 
-        headless_settings = json.dumps({"permissions": {"allow": [f"mcp(munchkin_munchkin/munchkin_{t})" for t in _HEADLESS_ALLOW_TOOLS]}})
-        cmd = ["agy", "--resume", convo_id, "-p", prompt, "--mode", "accept-edits", "--settings", headless_settings, "--output-format", "text"]
-        if os.environ.get("MUNCHKIN_HEADLESS_SKIP_PERMISSIONS") == "1":
-            cmd.append("--dangerously-skip-permissions")
-        child_env = {
-            k: v
-            for k, v in os.environ.items()
-            if k
-            not in {
-                "TMUX",
-                "TMUX_PANE",
-                "KITTY_WINDOW_ID",
-                "KITTY_LISTEN_ON",
-                "WEZTERM_PANE",
-                "WEZTERM_UNIX_SOCKET",
-                "ANTIGRAVITY_CONVERSATION_ID",
-            }
+        cmd = _build_headless_cmd(agent, convo_id, prompt)
+        strip_env = {
+            "TMUX",
+            "TMUX_PANE",
+            "KITTY_WINDOW_ID",
+            "KITTY_LISTEN_ON",
+            "WEZTERM_PANE",
+            "WEZTERM_UNIX_SOCKET",
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "CLAUDECODE",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "CLAUDE_SESSION_ID",
         }
+        child_env = {k: v for k, v in os.environ.items() if k not in strip_env}
         child_env["MUNCHKIN_HEADLESS"] = "1"
 
         try:
             proc = subprocess.run(cmd, cwd=str(repo_root), env=child_env, capture_output=True, text=True, timeout=300, check=False)
         except OSError as exc:
-            return {"ok": False, "mode": "headless", "error": f"Failed to run agy: {exc}"}
+            return {"ok": False, "mode": "headless", "error": f"Failed to run {agent}: {exc}"}
         except subprocess.TimeoutExpired as exc:
             out_part = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
             err_part = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
@@ -576,7 +606,7 @@ def dispatch_target(
                     f"$ {' '.join(cmd)}\ntimeout=300\n--- STDOUT ---\n{out_part}\n--- STDERR ---\n{err_part}\n",
                     encoding="utf-8",
                 )
-            return {"ok": False, "mode": "headless", "error": f"Headless agy run timed out after 300s. See {log_file}", "log_file": str(log_file)}
+            return {"ok": False, "mode": "headless", "error": f"Headless {agent} run timed out after 300s. See {log_file}", "log_file": str(log_file)}
 
         with suppress(OSError):
             log_file.write_text(
@@ -586,12 +616,13 @@ def dispatch_target(
         stderr_text = proc.stderr or ""
         stderr_lower = stderr_text.lower()
         empty_out = not (proc.stdout or "").strip()
-        explicit_deny = bool(re.search(r"(?im)^\s*jetski:.*(?:auto-denied|no output produced)", stderr_text))
-        if proc.returncode != 0 or explicit_deny or (empty_out and ("auto-denied" in stderr_lower or "no output produced" in stderr_lower)):
+        explicit_deny = (agent == "agy") and bool(re.search(r"(?im)^\s*jetski:.*(?:auto-denied|no output produced)", stderr_text))
+        claude_err = (agent == "claude") and empty_out and ("error" in stderr_lower)
+        if proc.returncode != 0 or explicit_deny or claude_err or (empty_out and ("auto-denied" in stderr_lower or "no output produced" in stderr_lower)):
             return {
                 "ok": False,
                 "mode": "headless",
-                "error": f"agy --resume failed or auto-denied a tool (exit {proc.returncode}). See {log_file}",
+                "error": f"{agent} --resume failed or auto-denied a tool (exit {proc.returncode}). See {log_file}",
                 "log_file": str(log_file),
             }
         return {"ok": True, "mode": "headless", "log_file": str(log_file)}

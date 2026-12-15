@@ -34,7 +34,7 @@ By default, all Munchkin files inside a target repository are **local-only** and
             └── <id>-<slug>.yaml  # Approved issues (reopenable via :MunchkinReopen)
 ```
 
-### `.agents/plugins/munchkin/` (`agy` Plugin Bundle — v1)
+### `.agents/plugins/munchkin/` (`agy`) & Claude Code (`.claude/` + `.mcp.json`)
 
 For `agy`, Munchkin installs a self-contained native plugin under `.agents/plugins/munchkin/` rather than mutating tracked root `AGENTS.md` or the user's own `.agents/hooks.json`:
 
@@ -47,7 +47,13 @@ For `agy`, Munchkin installs a self-contained native plugin under `.agents/plugi
     └── AGENTS.md                 # Contract instructions loaded automatically by agy when plugin is active
 ```
 
-- **Future non-plugin harnesses:** If a future harness requires appending a bounded Munchkin pointer block to root `AGENTS.md` or merging into a shared `hooks.json`, those additions must be delimited cleanly so `:MunchkinClear` can strip them surgically without deleting or corrupting user-owned files.
+For **Claude Code (`claude`)**, `:MunchkinInit` / `:MunchkinRestart` also merge non-destructively (without clobbering user entries):
+
+- `.claude/rules/munchkin.md` — Contract instructions pointing Claude directly at `mcp__munchkin__munchkin_*`.
+- `.mcp.json` — Merges the `"munchkin"` stdio server under `mcpServers` (preserving existing servers; excluded in `.git/info/exclude` unless already git-tracked).
+- `.claude/settings.local.json` — Adds `"munchkin"` to `enabledMcpjsonServers` and appends `munchkin.cli hook --agent claude` handlers under `hooks` (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`), preserving existing user settings and hooks.
+
+- **Surgical removal:** `:MunchkinClear` strips only Munchkin's managed blocks, hook entries, and server registrations so user-owned `.mcp.json`, `.claude/settings.local.json`, `AGENTS.md`, and `.agents/hooks.json` stay intact (deleting `.mcp.json` or `.claude/settings.local.json` only if empty).
 
 ---
 
@@ -106,11 +112,11 @@ Every state transition has a single authoritative entry point.
 
 | Command | Behavior & Invariants |
 | :--- | :--- |
-| **`:MunchkinInit`** | Initializes `.munchkin/` (`.state.json` with `paused: false`, `next_issue_id: 0`), installs `.agents/plugins/munchkin/`, and adds `.munchkin/` and `.agents/plugins/munchkin/` to `.git/info/exclude`. |
-| **`:MunchkinRestart[!]`** | Refreshes `.agents/plugins/munchkin/` (when changed), hot-reloads live stdio MCP server modules (`SIGUSR1` + `mcp_reload_seq` + `notifications/tools/list_changed`; servers also auto-reload on source edits or unknown-tool calls) without dropping active agent pipes, and restarts the Neovim watcher. `!` (`SIGTERM`) is only for orphaned processes — never run it during a live `agy` session. |
+| **`:MunchkinInit`** | Initializes `.munchkin/` (`.state.json` with `paused: false`, `next_issue_id: 0`), installs `.agents/plugins/munchkin/` (`agy`) and Claude Code config (`.claude/rules/munchkin.md`, `.claude/settings.local.json`, `.mcp.json`), and adds local-only entries to `.git/info/exclude` (excluding `.mcp.json` only when untracked). |
+| **`:MunchkinRestart[!]`** | Refreshes `.agents/plugins/munchkin/` and Claude Code plugin config (when changed), hot-reloads live stdio MCP server modules (`SIGUSR1` + `mcp_reload_seq` + `notifications/tools/list_changed`; servers also auto-reload on source edits or unknown-tool calls) without dropping active agent pipes, and restarts the Neovim watcher. `!` (`SIGTERM`) is only for orphaned processes — never run it during a live agent session. |
 | **`:MunchkinPause [convo]`** | Valid only when initialized. Sets `paused: true` repo-wide (or adds the resolved conversation to `paused_sessions`). Paused hooks pass through so targeted agent(s) behave as normal. |
 | **`:MunchkinResume [convo]`** | Valid only when initialized. Clears repo-wide `paused` and `paused_sessions` (or removes the resolved conversation from `paused_sessions`), restoring hook enforcement. |
-| **`:MunchkinClear[!]`** | Destroys `.munchkin/` and `.agents/plugins/munchkin/`, removes Munchkin entries from `.git/info/exclude`, and surgically strips any Munchkin-injected lines/blocks from `AGENTS.md` or `hooks.json` without deleting user-owned files. |
+| **`:MunchkinClear[!]`** | Destroys `.munchkin/` and `.agents/plugins/munchkin/`, removes `.claude/rules/munchkin.md` and Munchkin entries from `.claude/settings.local.json`, `.mcp.json`, `.git/info/exclude`, `AGENTS.md`, and `.agents/hooks.json` without deleting user-owned files or settings. |
 | **`:MunchkinStage [-all \| <id...>]`** | 1. **Pre-flight check first:** verifies target `(agent, convo_id)` is dispatchable. If unreachable (e.g., open in an unsupported terminal), aborts cleanly and leaves the YAML in `issues/`.<br>2. Moves `issues/` → `staged/` (moving into `assignee`'s `<agent>/<convo_id>/staged/` folder if reassigned, appending prior owner to `ownership_history`).<br>3. Initializes `files_touched`, `staging`, and `staging_comments`.<br>4. Marks `pending_updates[id] = true`.<br>5. Sends one batched kick per target `(agent, convo_id)` (compact ID pointer for same convo; includes `issue_summary` + `proposed_fix` for reassigned or previously transferred issues). Serialized across distinct `(agent, convo_id)` pairs in v1. |
 | **`:MunchkinProcess [-all \| <id...>]`** | 1. **Never moves issues to `fixed/`:** if any targeted YAML has `fixed: true`, flags/warns the user to use `:MunchkinApprove` instead.<br>2. Hashes `staging_comments` and compares against `last_processed_comments_hash`; skips any YAML with unchanged comments.<br>3. Pre-flight checks target reachability, marks `pending_updates`, updates hashes, and sends a batched kick per `(agent, convo_id)` (serialized across distinct convos in v1). |
 | **`:MunchkinApprove [-all \| <id...>]`** | Single entry point to close issues: sets `fixed: true` and moves `staged/` → `fixed/`. Accepts `-all` or one/more issue IDs (e.g., `:MunchkinApprove 1 2`). |
@@ -125,23 +131,23 @@ Every state transition has a single authoritative entry point.
 
 ---
 
-## 5. Edit-Lock Invariant & `agy` Hook Enforcement
+## 5. Edit-Lock Invariant & Agent Hook Enforcement
 
-Configuration lives in `.agents/plugins/munchkin/hooks.json` (plus `.agents/plugins/munchkin/rules/AGENTS.md` for soft contract guidance).
+Configuration lives in `.agents/plugins/munchkin/hooks.json` (`agy`) and `.claude/settings.local.json` (`claude`, calling `munchkin.cli hook --agent claude <Event>`), backed by `.agents/plugins/munchkin/rules/AGENTS.md` and `.claude/rules/munchkin.md`.
 
 ### Edit-Lock Rule
-- In normal chat, project code edits (`edit_file` / `write_file`) are **blocked** whenever `<agent>/<convo_id>/staged/` is empty (a future `direct_stage` flag may relax this).
+- In normal chat, project code edits (`edit_file`/`write_file` on `agy`; `Edit`/`Write`/`MultiEdit`/`NotebookEdit` on `claude`) are **blocked** whenever `<agent>/<convo_id>/staged/` is empty (a future `direct_stage` flag may relax this).
 - Once an issue is in `staged/`, edits remain **unlocked** while any issue sits in `staged/` so direct terminal feedback works seamlessly.
 
 ### Hook Responsibilities
 
 | Hook | Behavior |
 | :--- | :--- |
-| **`SessionStart`** *(refreshed on `PreInvocation` / `Stop`)* | Records/refreshes `{ agent, convo_id, pid, terminal, window_id, cwd }` in `.state.json` (catching `/resume` or `/clear` session switches within the same window). Stamps a readable conversation handle via `ConversationService/UpdateConversation` (`annotations.title`) if no custom title is set. |
-| **`PreToolUse`** | • **If paused (repo-wide or this conversation):** immediate `"allow"` pass-through.<br>• **Always (while active):** hard `"deny"` any direct `edit_file`/`write_file` or mutating `run_command` targeting `.munchkin/` or `.agents/plugins/munchkin/` (read-only exclusion patterns like `find . -not -path './.munchkin*'` and `2>/dev/null` are allowed).<br>• **Gated MCP calls:** `"force_ask"` interactively (`"deny"` in headless runs) on `munchkin_mark_fixed`, `munchkin_drop_issue`, and `munchkin_ask_agent`.<br>• **When `staged/` is empty:** hard `"deny"` project `edit_file`/`write_file`; `"allow"` read-only `run_command`; `"ask"` on non-read-only `run_command`.<br>• **When `staged/` is non-empty:** project edits unlocked, with a cross-agent file-collision soft lock (`"ask"` interactively, `"deny"` headlessly) if another conversation's staged issue already lists that file in `files_touched`. |
-| **`PostToolUse`** | Captures file paths modified by `edit_file`/`write_file` to help populate/verify `files_touched`, and marks active backgrounded commands/subagents so `Stop` lets the agent wait for completion notifications. |
-| **`PreInvocation`** | Clears completed turn background-task wait flags and injects queued async consult replies as `systemMessage` steps before the model runs. |
-| **`Stop`** | Blocks turn exit (`{"decision": "continue", ...}`, bounded by `MAX_STOP_RETRIES`, which clears owned pending entries on exhaustion) **only** when this `(agent, convo_id)` still owns unaddressed work: staged `pending_updates[id]`, pending `pending_replies[id]` (`munchkin_log_reply`, unless exempted by an open async consult await), active `interrogations` (`awaiting_agent`/`closing`), or `pending_assessments`, and no background task exemption (`bg_task_awaits`) applies. Normal exploratory chat exits freely. |
+| **`SessionStart`** *(refreshed on `PreInvocation`/`UserPromptSubmit`/`Stop`)* | Records/refreshes `{ agent, convo_id, pid, terminal, window_id, cwd }` in `.state.json` (skipping subagents with `rootConversationId` or Claude `agent_id`). For `agy`, stamps a readable conversation handle via `ConversationService/UpdateConversation` (`annotations.title`) if unset. |
+| **`PreToolUse`** | • **If paused:** immediate `"allow"` pass-through (`agy`) or `{}` (`claude`, preserving Claude's own permission mode).<br>• **Always (while active):** hard `"deny"` any direct file write or mutating shell (`run_command`/`Bash`) targeting `.munchkin/`, `.agents/plugins/munchkin/`, or `.claude/rules/munchkin.md` (read-only exclusion patterns like `find . -not -path './.munchkin*'` and `2>/dev/null` are allowed).<br>• **Gated MCP calls:** `"force_ask"` (`agy`) / `permissionDecision: "ask"` (`claude`) interactively (`"deny"` headlessly) on `munchkin_mark_fixed`, `munchkin_drop_issue`, and `munchkin_ask_agent`. Safe `mcp__munchkin__munchkin_*` calls inject `agent` + `convo_id` via `updatedInput` (Claude) or `overwrite` (`agy`).<br>• **When `staged/` is empty:** hard `"deny"` project file edits; read-only shell passes through; non-read-only shell asks confirmation.<br>• **When `staged/` is non-empty:** project edits unlocked, with a cross-agent file-collision soft lock (`"ask"` interactively, `"deny"` headlessly) if another conversation's staged issue already lists that file in `files_touched`. |
+| **`PostToolUse`** | Captures file paths modified by `agy`/`claude` file-write tools into `files_touched`, and marks active backgrounded commands/subagents (`run_in_background`, `IsDaemon`, `invoke_subagent`) so `Stop` lets the agent wait for completion notifications. |
+| **`PreInvocation`** / **`UserPromptSubmit`** | Clears completed turn background-task wait flags and injects queued async consult replies (`injectSteps` for `agy`; `hookSpecificOutput.additionalContext` for Claude `UserPromptSubmit`) before the model runs. |
+| **`Stop`** | Blocks turn exit (`{"decision": "continue", ...}` for `agy`; `{"decision": "block", ...}` for `claude`, bounded by `MAX_STOP_RETRIES`) **only** when this `(agent, convo_id)` still owns unaddressed work: staged `pending_updates[id]`, pending `pending_replies[id]`, active `interrogations`, or `pending_assessments`, and no background task exemption (`bg_task_awaits`) applies. Normal exploratory chat exits freely. |
 
 ---
 
@@ -172,12 +178,12 @@ Terminal interaction sits behind a pluggable adapter interface (`find_session`, 
 
 ### 3-Branch Dispatch Matrix (Checked During Pre-Flight)
 
-1. **Live `agy` on `<convo_id>` in a controllable terminal (verified live in `foreground_processes` and idle):**
+1. **Live agent on `<convo_id>` in a controllable terminal (verified live in `foreground_processes` and idle):**
    - Kick live via PTY bracketed paste + delayed `Enter`.
-2. **Live `agy` on `<convo_id>` in an uncontrollable/unsupported terminal (or busy on an incompatible prompt):**
+2. **Live agent on `<convo_id>` in an uncontrollable/unsupported terminal (or busy on an incompatible prompt):**
    - **Refuse pre-flight** and report clearly. Never spawn a parallel headless `--resume -p` against an already-open conversation. User can close that terminal (allowing headless dispatch) or `:MunchkinTransfer` ownership.
-3. **No live `agy` process running `<convo_id>`:**
-   - Dispatch headlessly in the background: `agy --resume <convo_id> -p "<msg>"` (with appropriate non-interactive tool mode and readable session title handle so the user can `/resume` into it anytime later).
+3. **No live agent process running `<convo_id>`:**
+   - Dispatch headlessly in the background: `agy --resume <convo_id> -p "<msg>"` (or `claude --resume <convo_id> -p --permission-mode acceptEdits ... -- "<msg>"`), with non-interactive MCP tool allowlisting so the user can `/resume` into it anytime later.
 
 ---
 

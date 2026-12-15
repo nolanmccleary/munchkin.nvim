@@ -489,15 +489,22 @@ def reconcile_state(repo_root: Path) -> None:
 # ── Environment, sessions, pause & MCP PID lifecycle ─────────────────────────
 
 def init_env(repo_root: Path, munchkin_root: Path, python_exe: str | None = None) -> dict[str, Any]:
-    """Initialize `.munchkin/`, `.agents/plugins/munchkin/`, and `.git/info/exclude`."""
+    """Initialize `.munchkin/`, agent plugins (`agy` + `claude`), and `.git/info/exclude`."""
     m_dir = munchkin_dir(repo_root)
     (m_dir / "consults").mkdir(parents=True, exist_ok=True)
     sp = state_path(repo_root)
     if not sp.exists():
         atomic_write_text(sp, json.dumps(_default_state(), indent=2, sort_keys=True) + "\n")
     plugin_dir = plugin_gen.install_agy_plugin(repo_root, munchkin_root, python_exe=python_exe)
+    claude_plugin = plugin_gen.install_claude_plugin(repo_root, munchkin_root, python_exe=python_exe)
     plugin_gen.add_git_excludes(repo_root)
-    return {"ok": True, "initialized": True, "munchkin_dir": str(m_dir), "plugin_dir": str(plugin_dir)}
+    return {
+        "ok": True,
+        "initialized": True,
+        "munchkin_dir": str(m_dir),
+        "plugin_dir": str(plugin_dir),
+        "claude_plugin": claude_plugin,
+    }
 
 
 def is_paused(st: dict[str, Any], agent: str | None = None, convo_id: str | None = None) -> bool:
@@ -746,10 +753,11 @@ def restart_env(
     hard: bool = False,
     python_exe: str | None = None,
 ) -> dict[str, Any]:
-    """Refresh plugin bundle and hot-reload (or hard-stop if `hard=True`) running MCP server(s)."""
+    """Refresh plugin bundles and hot-reload (or hard-stop if `hard=True`) running MCP server(s)."""
     if not is_initialized(repo_root):
         raise MunchkinError("Munchkin is not initialized in this repo. Run :MunchkinInit first.")
     plugin_dir = plugin_gen.install_agy_plugin(repo_root, munchkin_root, python_exe=python_exe)
+    claude_plugin = plugin_gen.install_claude_plugin(repo_root, munchkin_root, python_exe=python_exe)
     plugin_gen.add_git_excludes(repo_root)
     ps_ok, discovered = _discover_mcp_pids_checked(repo_root)
 
@@ -774,12 +782,12 @@ def restart_env(
         st["mcp_pids"] = [] if hard else verified_live
 
     if hard:
-        warning = "Hard stop sent SIGTERM to MCP server(s); restart active agy session(s) to reconnect munchkin_munchkin."
+        warning = "Hard stop sent SIGTERM to MCP server(s); restart active agent session(s) to reconnect munchkin."
     elif untracked:
         n_u = len(untracked)
         warning = (
             f"Found {n_u} legacy untracked MCP {'process' if n_u == 1 else 'processes'} that cannot hot-reload; "
-            "restart agy cleanly (do NOT run :MunchkinRestart! during a live agy session)."
+            "restart your agent session cleanly (do NOT run :MunchkinRestart! during a live session)."
         )
     else:
         warning = ""
@@ -792,6 +800,7 @@ def restart_env(
         "untracked_pids": untracked,
         "warning": warning,
         "plugin_dir": str(plugin_dir),
+        "claude_plugin": claude_plugin,
     }
 
 
@@ -2971,14 +2980,14 @@ def interrogate_finish(
 # ── Codebase/target health assessment (:MunchkinAssess) ─────────────────────
 
 _ASSESS_SKIP_DIRS = frozenset({
-    ".git", ".munchkin", ".agents", "__pycache__", "node_modules",
+    ".git", ".munchkin", ".agents", ".claude", "__pycache__", "node_modules",
     ".venv", "venv", "dist", "build", "vendor", ".next", ".nuxt", "target",
 })
 _ASSESS_SKIP_FILENAMES = frozenset({
     "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lockb", "bun.lock",
     "Cargo.lock", "poetry.lock", "uv.lock", "Pipfile.lock", "Gemfile.lock",
     "composer.lock", "Podfile.lock", "Package.resolved", "go.sum", "flake.lock",
-    ".DS_Store",
+    ".DS_Store", ".mcp.json",
 })
 _ASSESS_SKIP_SUFFIXES = (".min.js", ".min.css", ".bundle.js", ".map", ".svg")
 
@@ -3031,7 +3040,7 @@ def _norm_rel_target(repo_root: Path, target: str | None) -> tuple[str, Path]:
 
 def _is_excluded_rel(rel_posix: str) -> bool:
     parts = rel_posix.split("/")
-    return any(p in {".munchkin", ".agents", ".git"} for p in parts)
+    return any(p in {".munchkin", ".agents", ".claude", ".git"} for p in parts)
 
 
 def _list_repo_files(repo_root: Path, rel_target: str = ".") -> list[str]:

@@ -214,14 +214,22 @@ class TestContractInterlocks(unittest.TestCase):
             post_matcher = "|".join(e.get("matcher", "") for e in post_entries)
             post_tools = {t for t in post_matcher.split("|") if t}
 
+            plugin_gen.install_claude_plugin(repo, Path(REPO_ROOT))
+            cl_settings = json.loads((repo / ".claude" / "settings.local.json").read_text(encoding="utf-8"))
+            cl_events = set((cl_settings.get("hooks") or {}).keys())
+            cl_post_matcher = "|".join(e.get("matcher", "") for e in cl_settings["hooks"]["PostToolUse"])
+            cl_post_tools = {t.lower() for t in cl_post_matcher.split("|") if t}
+
         self.assertEqual(gen_events, set(hooks.HOOK_EVENTS))
+        self.assertEqual(cl_events, set(hooks.CLAUDE_HOOK_EVENTS))
+        self.assertTrue(hooks.CLAUDE_FILE_WRITE_TOOLS.issubset(cl_post_tools))
         self.assertEqual(set(hooks.HOOK_EVENTS), set(test_fuzz.FUZZED_HOOK_EVENTS))
         expected_post = set(hooks.FILE_WRITE_TOOLS) | {"run_command", "invoke_subagent", "run_workflow"}
         self.assertTrue(expected_post.issubset(post_tools), f"Missing PostToolUse matchers: {expected_post - post_tools}")
 
         readme = _read("README.md")
         helpdoc = _read("doc/munchkin.txt")
-        for ev in hooks.HOOK_EVENTS:
+        for ev in set(hooks.HOOK_EVENTS) | set(hooks.CLAUDE_HOOK_EVENTS):
             self.assertIn(ev, readme, f"Hook event {ev} missing from README.md")
             self.assertIn(ev, helpdoc, f"Hook event {ev} missing from doc/munchkin.txt")
 
@@ -271,6 +279,20 @@ class TestContractInterlocks(unittest.TestCase):
             )
             st2 = json.loads(res_st2.stdout)
             self.assertTrue(any(s.get("convo_id") == "c1" for s in st2["sessions"]))
+
+            cl_pre = json.dumps({
+                "session_id": "cl-probe",
+                "cwd": str(repo),
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Edit",
+                "tool_input": {"file_path": str(repo / "app.py")},
+            })
+            res_cl = subprocess.run(
+                [sys.executable, "-m", "munchkin.cli", "hook", "--agent", "claude", "PreToolUse"],
+                input=cl_pre, env=env, capture_output=True, text=True, check=True,
+            )
+            cl_out = json.loads(res_cl.stdout)
+            self.assertEqual(cl_out["hookSpecificOutput"]["permissionDecision"], "deny")
 
     def test_commands_and_config_doc_parity_and_no_lowercase_leaks(self):
         cmds_lua = _read("lua/munchkin/commands.lua")

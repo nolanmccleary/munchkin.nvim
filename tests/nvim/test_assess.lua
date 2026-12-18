@@ -280,6 +280,19 @@ store.record_assessment(Path(%q), entries=[
       h.wait_for(1000, function() return #async_calls >= 4 end, ":MunchkinAssess README.md did not dispatch immediately")
       assess.close()
 
+      -- Resolve pending_assessments from assess_selected() / :MunchkinAssess README.md before testing [i] ignore & cache restore
+      run_py(string.format([[
+import sys; sys.path.insert(0, %q)
+from pathlib import Path
+from munchkin import store
+store.record_assessment(Path(%q), entries=[
+    {"path": "Sources/Drawer/CanvasView.swift", "intent_score": 95, "bug_confidence": 95, "summary": "Verified"},
+    {"path": "Sources/Drawer/VeryLongToolbarControllerNameForResizeTest.swift", "intent_score": 90, "bug_confidence": 90, "summary": "Verified"},
+    {"path": "Sources/DrawerCore/Palette.swift", "intent_score": 90, "bug_confidence": 90, "summary": "Verified"},
+    {"path": "README.md", "intent_score": 95, "bug_confidence": 95, "summary": "Verified"},
+], target=".", agent="agy", convo_id="aaaa1111-bbbb-cccc-dddd-000000000000")
+]], cli.plugin_root() .. "/python", repo))
+
       -- toggle_queue after assess_all excludes single item cleanly; submit_queued restores queue on failure
       local l2, r2 = assess.open(".", { interactive = true })
       h.assert_true(l2 ~= nil and r2 ~= nil)
@@ -306,6 +319,161 @@ store.record_assessment(Path(%q), entries=[
       feed_key("c", "mx")
       h.wait_for(1000, function() return fail_done end, "Failed submit_queued did not invoke callback")
       h.assert_contains(table.concat(vim.api.nvim_buf_get_lines(r2, 0, -1, false), "\n"), "[x] Queued for batch")
+
+      -- Restore cli.run_async mock for persistent [i] ignore, a+c exclude-and-repeat, unignore, and 'e' edit
+      local run_results = {}
+      h.patch(cli, "run_async", function(args, cb)
+        if args[1] == "assess" and args[2] == "run" then
+          local targets_arg = {}
+          local target_val = "."
+          local ag_val, cv_val = "claude", "eeee2222-ffff-0000-1111-000000000000"
+          local i = 3
+          while i <= #args do
+            if args[i] == "--target" then
+              target_val = args[i + 1]
+              i = i + 2
+            elseif args[i] == "--agent" then
+              ag_val = args[i + 1]
+              i = i + 2
+            elseif args[i] == "--convo" then
+              cv_val = args[i + 1]
+              i = i + 2
+            elseif args[i] == "--targets" then
+              i = i + 1
+              while i <= #args and not vim.startswith(args[i], "--") do
+                table.insert(targets_arg, args[i])
+                i = i + 1
+              end
+            else
+              i = i + 1
+            end
+          end
+          local py_out = run_py(string.format([[
+import json, sys; sys.path.insert(0, %q)
+from pathlib import Path
+from munchkin import store
+t_list = %s
+res = store.start_assessment(Path(%q), target=%q, targets=(t_list or None), agent=%q, convo_id=%q, preflight_fn=lambda *a: {"ok": True, "mode": "tmux"}, dispatch_fn=lambda *a: {"ok": True, "mode": "tmux"})
+print(json.dumps(res))
+]], cli.plugin_root() .. "/python", vim.json.encode(targets_arg), repo, target_val, ag_val, cv_val))
+          local parsed = vim.json.decode(py_out)
+          table.insert(run_results, parsed)
+          cb(true, parsed)
+        elseif args[1] == "assess" and args[2] == "ignore" then
+          local target_val = ""
+          local i = 3
+          while i <= #args do
+            if args[i] == "--target" then
+              target_val = args[i + 1]
+              i = i + 2
+            else
+              i = i + 1
+            end
+          end
+          local py_out = run_py(string.format([[
+import json, sys; sys.path.insert(0, %q)
+from pathlib import Path
+from munchkin import store
+print(json.dumps(store.toggle_assess_ignore(Path(%q), %q)))
+]], cli.plugin_root() .. "/python", repo, target_val))
+          cb(true, vim.json.decode(py_out))
+        end
+      end)
+
+      local function find_assess_panes()
+        local lw, lb, rw, rb = nil, nil, nil, nil
+        for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+          local b = vim.api.nvim_win_get_buf(w)
+          if vim.bo[b].filetype == "munchkin-assess" then
+            lw, lb = w, b
+          elseif vim.bo[b].filetype == "munchkin-assess-detail" then
+            rw, rb = w, b
+          end
+        end
+        return lw, lb, rw, rb
+      end
+
+      -- Press 'o' on README.md -> sets [i] in checkbox column, clears queue on README.md, updates RHS [ignored]
+      local lw2, lb2, _, rb2 = find_assess_panes()
+      h.assert_true(lw2 ~= nil and lb2 ~= nil and rb2 ~= nil, "Expected reopened assess panes")
+      move_cursor_to_match(lb2, lw2, "README.md")
+      feed_key("o", "mx")
+      h.wait_for(1000, function()
+        return table.concat(vim.api.nvim_buf_get_lines(lb2, 0, -1, false), "\n"):find("[i] README.md", 1, true) ~= nil
+      end, "Expected [i] ignore flag on README.md row")
+      local lhs_ign_txt = table.concat(vim.api.nvim_buf_get_lines(lb2, 0, -1, false), "\n")
+      h.assert_contains(lhs_ign_txt, "[i] README.md")
+      local rhs_ign_txt = table.concat(vim.api.nvim_buf_get_lines(rb2, 0, -1, false), "\n")
+      h.assert_contains(rhs_ign_txt, "[i] Ignored")
+      h.assert_true(rhs_ign_txt:find("[x] Queued for batch", 1, true) == nil, "Ignoring README.md must clear its queue marker")
+
+      -- <Space> on an [i] row must NOT queue it
+      feed_key("<Space>", "mx")
+      local rhs_after_space = table.concat(vim.api.nvim_buf_get_lines(rb2, 0, -1, false), "\n")
+      h.assert_true(rhs_after_space:find("[x] Queued for batch", 1, true) == nil, "<Space> must refuse queueing an [i] node")
+
+      -- Close & reopen -> [i] flag persists across sessions; 'a' + 'c' skips ignored README.md while keeping [i]
+      assess.close()
+      assess.open(".", { interactive = true })
+      local lw3, lb3, _, rb3 = find_assess_panes()
+      h.assert_true(lw3 ~= nil and lb3 ~= nil and rb3 ~= nil, "Expected assess panes after reopen")
+      h.assert_contains(table.concat(vim.api.nvim_buf_get_lines(lb3, 0, -1, false), "\n"), "[i] README.md")
+
+      local before_runs = #run_results
+      feed_key("a", "mx")
+      feed_key("c", "mx")
+      h.wait_for(1000, function() return #run_results > before_runs end, "Expected a+c to dispatch assess run")
+      h.assert_true(run_results[#run_results].skipped_ignored >= 1, "Expected start_assessment to skip [i] README.md")
+      h.assert_contains(table.concat(vim.api.nvim_buf_get_lines(lb3, 0, -1, false), "\n"), "[i] README.md")
+
+      -- Complete the dispatched run (for the 3 active files only); ignored README.md retains [i]
+      run_py(string.format([[
+import sys; sys.path.insert(0, %q)
+from pathlib import Path
+from munchkin import store
+store.record_assessment(Path(%q), entries=[
+    {"path": "Sources/Drawer/CanvasView.swift", "intent_score": 95, "bug_confidence": 95, "summary": "Verified"},
+    {"path": "Sources/Drawer/VeryLongToolbarControllerNameForResizeTest.swift", "intent_score": 90, "bug_confidence": 90, "summary": "Verified"},
+    {"path": "Sources/DrawerCore/Palette.swift", "intent_score": 90, "bug_confidence": 90, "summary": "Verified"},
+], target=".", agent="agy", convo_id="aaaa1111-bbbb-cccc-dddd-000000000000")
+]], cli.plugin_root() .. "/python", repo))
+      assess.refresh()
+
+      -- Press 'o' again on README.md -> unignores and restores cached 95% score immediately
+      move_cursor_to_match(lb3, lw3, "README.md")
+      feed_key("o", "mx")
+      h.wait_for(1000, function()
+        local txt = table.concat(vim.api.nvim_buf_get_lines(lb3, 0, -1, false), "\n")
+        return txt:find("[ ] README.md", 1, true) ~= nil and txt:find("[i] README.md", 1, true) == nil
+      end, "Expected 'o' to clear [i] flag on README.md")
+      h.assert_contains(table.concat(vim.api.nvim_buf_get_lines(rb3, 0, -1, false), "\n"), "95%")
+
+      -- <Left> inside an unrolled section collapses its enclosing parent dir cleanly
+      move_cursor_to_match(lb3, lw3, "CanvasView.swift")
+      feed_key("<Left>", "mx")
+      local lhs_collapsed_drawer = table.concat(vim.api.nvim_buf_get_lines(lb3, 0, -1, false), "\n")
+      h.assert_true(lhs_collapsed_drawer:find("CanvasView.swift", 1, true) == nil, "<Left> inside CanvasView.swift should collapse Drawer/")
+      h.assert_contains(vim.api.nvim_get_current_line(), "Drawer/")
+
+      -- <Left> again on collapsed Drawer/ collapses enclosing Sources/
+      feed_key("<Left>", "mx")
+      local lhs_collapsed_sources = table.concat(vim.api.nvim_buf_get_lines(lb3, 0, -1, false), "\n")
+      h.assert_true(lhs_collapsed_sources:find("Drawer/", 1, true) == nil, "<Left> on collapsed Drawer/ should collapse Sources/")
+      h.assert_true(lhs_collapsed_sources:find("DrawerCore/", 1, true) == nil)
+      h.assert_contains(vim.api.nvim_get_current_line(), "Sources/")
+
+      -- <Right> re-expands Sources/, and <Left> in RHS returns focus to LHS
+      feed_key("<Right>", "mx")
+      h.assert_contains(table.concat(vim.api.nvim_buf_get_lines(lb3, 0, -1, false), "\n"), "Drawer/")
+      feed_key("<Tab>", "mx")
+      h.assert_eq(vim.api.nvim_get_current_buf(), rb3)
+      feed_key("<Left>", "mx")
+      h.assert_eq(vim.api.nvim_get_current_buf(), lb3)
+
+      -- 'e' opens the selected file cleanly
+      move_cursor_to_match(lb3, lw3, "README.md")
+      feed_key("e", "mx")
+      h.assert_contains(vim.api.nvim_buf_get_name(0), "README.md")
 
       assess.close()
       vim.o.columns = prev_cols

@@ -99,6 +99,14 @@ function M.statusline(repo_root)
       end
     end
     local paused_n = type(st.paused_sessions) == "table" and #st.paused_sessions or 0
+    local queued_n = 0
+    if type(st.dispatch_queue) == "table" then
+      for _, qitems in pairs(st.dispatch_queue) do
+        if type(qitems) == "table" then
+          queued_n = queued_n + #qitems
+        end
+      end
+    end
     local counts = { issues = 0, staged = 0 }
     M._walk_issue_yamls(repo .. "/.munchkin", { "issues", "staged" }, function(bucket)
       counts[bucket] = counts[bucket] + 1
@@ -107,6 +115,9 @@ function M.statusline(repo_root)
     local parts = {}
     if running > 0 then
       table.insert(parts, string.format("%d running", running))
+    end
+    if queued_n > 0 then
+      table.insert(parts, string.format("%d queued", queued_n))
     end
     if paused_n > 0 then
       table.insert(parts, string.format("%d paused", paused_n))

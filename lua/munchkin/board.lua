@@ -315,7 +315,7 @@ local function render_rhs(opts)
     local convo_hdr = b:add({
       { text = "  ▾ ", group = tab.hl },
       { text = string.format("Conversation (%d)", h_count), group = "MunchkinSection" },
-      { text = "   (↑/↓ scroll · i type · <CR> send · <C-j> newline)", group = "MunchkinMuted" },
+      { text = "   (↑/↓ scroll · ← collapse · i type · <CR> send · <C-j> newline)", group = "MunchkinMuted" },
     })
     local history_start = #b.lines + 1
     if h_count == 0 then
@@ -663,6 +663,16 @@ local function setup_rhs_keymaps(buf)
     if S.convo_expanded then M.send_chat() end
   end
 
+  local function on_normal_left()
+    if S.convo_expanded then
+      sync_comment_from_rhs()
+      S.convo_expanded, S.rhs_last_zone, S.rhs_in_history_scroll = false, 1, false
+      render_rhs()
+    else
+      focus_lhs()
+    end
+  end
+
   ui.map_buf(buf, {
     { "n", "<Space>", function()
       if S.rhs_last_zone == 1 then M.toggle_box("primary")
@@ -670,6 +680,7 @@ local function setup_rhs_keymaps(buf)
     end },
     { "n", "<CR>",     on_normal_cr },
     { "n", "<kEnter>", on_normal_cr },
+    { "n", "<Left>",   on_normal_left },
     { "n", "c", function()
       if not S.convo_expanded then
         vim.schedule(function() M.submit() end)
@@ -799,9 +810,14 @@ function M.submit()
           ui.notify(string.format("aborted %s/%s: %s", s_str(ab.agent), s_str(ab.convo_id), s_str(ab.error)), vim.log.levels.ERROR)
         end
       end
+      local queued_n = 0
       for _, dp in ipairs(s_tbl(payload.dispatched)) do
-        if type(dp) == "table" and not dp.ok then
-          ui.notify(string.format("dispatch failed for %s/%s: %s", s_str(dp.agent), s_str(dp.convo_id), s_str(dp.error)), vim.log.levels.ERROR)
+        if type(dp) == "table" then
+          if not dp.ok then
+            ui.notify(string.format("dispatch failed for %s/%s: %s", s_str(dp.agent), s_str(dp.convo_id), s_str(dp.error)), vim.log.levels.ERROR)
+          elseif dp.mode == "queued" then
+            queued_n = queued_n + 1
+          end
         end
       end
       for iid, _ in pairs(touched_ids) do
@@ -811,6 +827,7 @@ function M.submit()
       for _, k in ipairs({ "dropped", "approved", "staged", "restaged" }) do
         if #s_tbl(payload[k]) > 0 then table.insert(parts, string.format("%s=%d", k, #payload[k])) end
       end
+      if queued_n > 0 then table.insert(parts, string.format("queued=%d (busy)", queued_n)) end
       if #parts > 0 then ui.notify("applied: " .. table.concat(parts, ", ")) end
       if ui.valid_buf(S.lhs_buf) or ui.valid_buf(S.rhs_buf) then M.refresh({ bg = true }) end
       if ok then return end
@@ -854,7 +871,11 @@ function M.send_chat()
     local payload = type(res) == "table" and res or decoded
     if ok and type(payload) == "table" and payload.ok then
       if type(payload.history) == "table" and S.by_id[iid] then S.by_id[iid].history = payload.history end
-      ui.notify(string.format("sent message on Issue #%d (%s)", iid, s_str(payload.mode ~= nil and payload.mode or "dispatched")))
+      if payload.mode == "queued" then
+        ui.notify(string.format("queued message on Issue #%d (will send when agent is idle)", iid))
+      else
+        ui.notify(string.format("sent message on Issue #%d (%s)", iid, s_str(payload.mode ~= nil and payload.mode or "dispatched")))
+      end
     else
       if type(payload) ~= "table" or payload.rolled_back ~= false then S.chat_drafts[iid] = clean_msg end
       local err = (type(payload) == "table" and payload.error) or res or "chat dispatch failed"

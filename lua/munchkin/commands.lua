@@ -208,6 +208,8 @@ function M.register()
           for _, d in ipairs(data.dispatched or {}) do
             if not d.ok then
               notify(string.format("dispatch failed for %s/%s: %s", d.agent, d.convo_id, tostring(d.error)), vim.log.levels.ERROR)
+            elseif d.mode == "queued" then
+              notify(string.format("queued dispatch for %s/%s (will send when idle)", tostring(d.agent), tostring(d.convo_id):sub(1, 8)))
             end
           end
           if ok then return end

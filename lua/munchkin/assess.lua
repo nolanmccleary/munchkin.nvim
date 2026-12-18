@@ -330,24 +330,30 @@ local function render_rhs()
     end
 
     if is_dir then
-      add_meta_row("Coverage: ", string.format("%d/%d files assessed (%d stale)", tonumber(item.assessed_files) or 0, tonumber(item.total_files) or 0, tonumber(item.stale_files) or 0))
+      local ig_f = tonumber(item.ignored_files) or 0
+      local ig_s = (ig_f > 0) and string.format(", %d ignored", ig_f) or ""
+      add_meta_row("Coverage: ", string.format("%d/%d files assessed (%d stale%s)", tonumber(item.assessed_files) or 0, tonumber(item.total_files) or 0, tonumber(item.stale_files) or 0, ig_s))
     end
     if is_present(item.agent) and item.agent ~= "" then
       local ts = (is_present(item.updated_at) and item.updated_at ~= "") and (" · " .. s_str(item.updated_at)) or ""
       add_meta_row("Assessed: ", string.format("%s/%s%s", s_str(item.agent), s_str(item.convo_id):sub(1, 8), ts))
-    elseif not item.assessed then
+    elseif not item.assessed and not item.ignored then
       add_meta_row("Status:   ", "Not yet assessed")
     end
 
     local scope_root = (S.view and S.view.view_dir) or S.target_arg or "."
-    if S.queued[scope_root] then
+    if item.ignored_direct then
+      add_meta_row("Queue:    ", "[i] Ignored — skipped by assess & rollups ('o' to unignore)", "MunchkinMuted")
+    elseif item.ignored_inherited then
+      add_meta_row("Queue:    ", string.format("[i] Ignored via '%s/' ('o' on parent to unignore)", s_str(item.ignored_by)), "MunchkinMuted")
+    elseif S.queued[scope_root] then
       add_meta_row("Queue:    ", "[x] Queued (all) — press c to submit (a to clear)", "MunchkinQueued")
     elseif S.queued[item.path] then
       add_meta_row("Queue:    ", "[x] Queued for batch (<Space> untoggle · c submit)", "MunchkinQueued")
     elseif is_covered_by_queued_ancestor(item.path) then
       add_meta_row("Queue:    ", "[·] Included via queued parent dir (<Space> exclude · c submit)", "MunchkinQueued")
     else
-      add_meta_row("Queue:    ", "[ ] <Space> queue · a queue all · c submit · m model", "MunchkinMuted")
+      add_meta_row("Queue:    ", "[ ] <Space> queue · o ignore · a all · c submit · m model", "MunchkinMuted")
     end
 
     if item.assessing then
@@ -484,7 +490,7 @@ local function render_lhs()
   add_clipped_segments(b, model_segs, avail)
 
   add_clipped_segments(b, {
-    { text = " Space queue · a queue all · c submit · <CR> fold · \\ up · q", group = "MunchkinMuted" },
+    { text = " Space queue · o ignore · a all · c submit · <CR> fold · \\ up · q", group = "MunchkinMuted" },
   }, avail)
   b:add({ { text = " " .. string.rep("─", math.max(4, avail - 1)), group = "MunchkinBorder" } })
 
@@ -504,18 +510,21 @@ local function render_lhs()
       local is_sel = (idx == S.selected_idx)
       local is_dir = (ch.kind == "dir")
       local has_kids = is_dir and type(ch.children) == "table" and #ch.children > 0
-      local is_q_row = (S.queued[ch.path] == true) or all_queued
-      local is_q_cov = is_covered_by_queued_ancestor(ch.path)
-      local qmark = is_q_row and "[x] " or (is_q_cov and "[·] " or "[ ] ")
+      local is_ig = (ch.ignored == true)
+      local is_q_row = (not is_ig) and ((S.queued[ch.path] == true) or all_queued)
+      local is_q_cov = (not is_ig) and is_covered_by_queued_ancestor(ch.path)
+      local qmark = is_ig and "[i] " or (is_q_row and "[x] " or (is_q_cov and "[·] " or "[ ] "))
       local prefix = (is_sel and "▸ " or "  ") .. qmark
       local indent = string.rep("  ", tonumber(ch.depth) or 0)
       local caret = has_kids and (S.collapsed[ch.path] and "▸ " or "▾ ") or (is_dir and "  " or "")
       local disp_name = indent .. caret .. tostring(ch.name) .. (is_dir and "/" or "")
       longest_name = math.max(longest_name, vim.api.nvim_strwidth(disp_name))
 
-      local cb, cpct, chl = render_bar(ch.health_score, ch.stale, ch.assessing)
+      local cb, cpct, chl = render_bar(is_ig and nil or ch.health_score, (not is_ig) and ch.stale, (not is_ig) and ch.assessing)
       local full_tag, short_tag, thl = "", "", "MunchkinMuted"
-      if ch.assessing then
+      if is_ig then
+        full_tag, short_tag, thl = " [ignored]", " i", "MunchkinMuted"
+      elseif ch.assessing then
         full_tag, short_tag, thl = " [run]", " *", "MunchkinQueued"
       elseif ch.stale then
         full_tag, short_tag, thl = " [stale]", " !", "MunchkinQueued"
@@ -538,6 +547,7 @@ local function render_lhs()
         idx = idx,
         is_sel = is_sel,
         is_dir = is_dir,
+        is_ig = is_ig,
         queued = is_q_row or is_q_cov,
         prefix = prefix,
         sel_hl = is_sel and "MunchkinCursor" or (is_q_row and "MunchkinQueued" or "MunchkinMuted"),
@@ -553,7 +563,7 @@ local function render_lhs()
     local col_w = math.max(4, math.min(min_max_name_w, math.max(longest_name + 2, 12)))
     for _, spec in ipairs(rows_spec) do
       local name_col = ui.pad_display(ui.clip_display(spec.disp_name, col_w), col_w)
-      local nhl = spec.is_sel and "MunchkinCursor" or (spec.is_dir and "MunchkinFile" or "MunchkinBody")
+      local nhl = spec.is_sel and "MunchkinCursor" or (spec.is_ig and "MunchkinMuted" or (spec.is_dir and "MunchkinFile" or "MunchkinBody"))
       local r = add_clipped_segments(b, {
         { text = spec.prefix, group = spec.sel_hl },
         { text = name_col, group = nhl },
@@ -774,7 +784,15 @@ local function collapse_or_parent()
     render_rhs()
     return true
   end
-  return jump_to_parent()
+  local view_dir = (S.view and S.view.view_dir) or "."
+  if item and item.parent_path and item.parent_path ~= view_dir then
+    S.collapsed[item.parent_path] = true
+    rebuild_flat_nodes(item.parent_path)
+    render_lhs()
+    render_rhs()
+    return true
+  end
+  return M.parent()
 end
 
 local function setup_lhs_keymaps(buf)
@@ -792,11 +810,12 @@ local function setup_lhs_keymaps(buf)
     { "n", "<Left>",  collapse_or_parent },
     { "n", "\\",      jump_to_parent },
     { "n", "<Space>", function() M.toggle_queue() end },
+    { "n", "o",       function() M.toggle_ignore() end },
     { "n", "c",       function() M.submit_queued() end },
     { "n", "a",       function() M.assess_all() end },
     { "n", "m",       function() M.cycle_agent() end },
     { "n", "i",       launch_interrogate_on_selected },
-    { "n", "o",       open_selected_file },
+    { "n", "e",       open_selected_file },
     { "n", "R",       function() M.refresh() end },
     { "n", "r",       function() M.refresh() end },
     { "n", "q",       function() M.close() end },
@@ -811,11 +830,13 @@ end
 local function setup_rhs_keymaps(buf)
   ui.map_buf(buf, {
     { "n", "<Space>", function() M.toggle_queue() end },
+    { "n", "o",       function() M.toggle_ignore() end },
     { "n", "c",       function() M.submit_queued() end },
     { "n", "a",       function() M.assess_all() end },
     { "n", "m",       function() M.cycle_agent() end },
     { "n", "i",       launch_interrogate_on_selected },
-    { "n", "o",       open_selected_file },
+    { "n", "e",       open_selected_file },
+    { "n", "<Left>",  focus_lhs },
     { "n", "<Tab>",   focus_lhs },
     { "n", "<Esc>",   focus_lhs, { nowait = false } },
     { "n", "R",       function() M.refresh() end },
@@ -1002,7 +1023,9 @@ local function expand_queued_path(nodes, anc_path)
     local kids = (S.view and S.view.tree) or (S.view and S.view.children) or {}
     S.queued[anc_path] = nil
     for _, ch in ipairs(kids) do
-      S.queued[ch.path] = true
+      if not ch.ignored then
+        S.queued[ch.path] = true
+      end
     end
     return true
   end
@@ -1010,7 +1033,9 @@ local function expand_queued_path(nodes, anc_path)
     if ch.path == anc_path then
       S.queued[anc_path] = nil
       for _, sub in ipairs(type(ch.children) == "table" and ch.children or {}) do
-        S.queued[sub.path] = true
+        if not sub.ignored then
+          S.queued[sub.path] = true
+        end
       end
       return true
     end
@@ -1032,6 +1057,10 @@ function M.toggle_queue()
   local item = selected_item()
   if not item then
     ui.notify("Nothing selected to queue.", vim.log.levels.ERROR)
+    return false
+  end
+  if item.ignored then
+    ui.notify("Target is ignored ([i]) — press 'o' to unignore first.", vim.log.levels.INFO)
     return false
   end
   local scope_root = (S.view and S.view.view_dir) or S.target_arg or "."
@@ -1066,6 +1095,33 @@ function M.toggle_queue()
   render_lhs()
   render_rhs()
   return true
+end
+
+function M.toggle_ignore()
+  local item = selected_item()
+  if not item or not S.repo then
+    ui.notify("Nothing selected to ignore.", vim.log.levels.ERROR)
+    return false
+  end
+  if item.ignored_inherited and not item.ignored_direct then
+    ui.notify(string.format("Ignored via parent '%s/' — press 'o' on parent to unignore.", s_str(item.ignored_by)), vim.log.levels.INFO)
+    return false
+  end
+  local ok, data = cli.run_sync({ "assess", "ignore", "--repo", S.repo, "--target", item.path })
+  if not ok or type(data) ~= "table" or data.ok == false then
+    local msg = (type(data) == "table" and data.error) or data or "Failed to toggle ignore flag."
+    ui.notify(tostring(msg), vim.log.levels.ERROR)
+    return false
+  end
+  if data.ignored == true then
+    S.queued[item.path] = nil
+    for qpath, _ in pairs(vim.deepcopy(S.queued)) do
+      if is_strict_ancestor(item.path, qpath) then
+        S.queued[qpath] = nil
+      end
+    end
+  end
+  return M.refresh()
 end
 
 function M.submit_queued()

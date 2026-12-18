@@ -28,7 +28,9 @@ and local AI coding agents (Antigravity `agy` and Claude Code `claude`).
                                                               *:MunchkinStage*
 :MunchkinStage [-all | {id}...]
                         Pre-flight check targets, move `issues/` -> `staged/`,
-                        and dispatch batched kicks per `(agent, convo_id)`.
+                        and dispatch batched kicks per `(agent, convo_id)`
+                        (auto-queuing into `dispatch_queue` when busy and
+                        flushing on `Stop` or after headless runs).
                         Defaults to current buffer issue ID when inside YAML.
 
                                                             *:MunchkinProcess*
@@ -96,10 +98,11 @@ and local AI coding agents (Antigravity `agy` and Claude Code `claude`).
                         storing scores and hashes in `.munchkin/assess.json`.
                         With `-i`, opens the cached two-pane tree health
                         explorer without auto-dispatching (`<CR>` fold/focus,
-                        `\`/`<Left>` parent, `<Right>` expand/child, `<Space>`
-                        queue toggle `[x]`, `a` queue all, `c` submit queued
-                        batch, `i` interrogate gaps, `m` switch model/agent,
-                        `o` open file).
+                        `<Left>` collapse/parent, `\` parent, `<Right>`
+                        expand/child, `<Space>` queue toggle `[x]`, `o` toggle
+                        `[i]` persistent ignore, `a` queue all, `c` submit
+                        queued batch, `i` interrogate gaps, `m` switch
+                        model/agent, `e` open file).
 
                                                               *:MunchkinIssues*
 :MunchkinIssues [tab]   Open the two-pane interactive issue UI (LHS columns

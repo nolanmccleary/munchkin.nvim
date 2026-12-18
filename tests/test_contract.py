@@ -176,12 +176,15 @@ class TestContractInterlocks(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(res["mode"], "reload")
 
+            rc, res = _run_cli(["flush", "--repo", str(repo)])
+            self.assertEqual(rc, 0)
+
             rc, res = _run_cli(["clear", "--repo", str(repo)])
             self.assertEqual(rc, 0)
 
         probed = {
             "init", "restart", "pause", "resume", "clear", "status", "list", "create",
-            "stage", "process", "approve", "reopen", "transfer", "apply", "kick", "chat", "interrogate", "assess", "hook", "mcp",
+            "stage", "process", "approve", "reopen", "transfer", "apply", "kick", "chat", "interrogate", "assess", "flush", "hook", "mcp",
         }
         self.assertEqual(set(cli.CLI_SUBCOMMANDS), probed)
 

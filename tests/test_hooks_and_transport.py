@@ -742,6 +742,130 @@ class TestHooksAndTransport(unittest.TestCase):
         self.assertNotIn("CLAUDE_SESSION_ID", env_called)
         self.assertEqual(env_called["MUNCHKIN_HEADLESS"], "1")
 
+    def test_outbound_dispatch_queue_on_busy_and_stop_flush(self):
+        import fcntl
+
+        store.register_session(
+            self.repo, "claude", "cl-q1", pid=os.getpid(), terminal="tmux", window_id="%21", run_state="running"
+        )
+        r0 = store.create_issue(self.repo, "claude", "cl-q1", "First issue", "Sum0", "Fix0")
+        r1 = store.create_issue(self.repo, "claude", "cl-q1", "Second issue", "Sum1", "Fix1")
+
+        # 1. Busy controllable live pane preflights to mode="queued"; uncontrollable still refuses
+        with mock.patch.object(transport.ADAPTERS["tmux"], "is_alive", return_value=True):
+            pf_q = transport.preflight_target(self.repo, "claude", "cl-q1", store.read_state(self.repo))
+        self.assertTrue(pf_q["ok"])
+        self.assertEqual(pf_q["mode"], "queued")
+
+        store.register_session(self.repo, "agy", "ag-unk", pid=os.getpid(), terminal="unknown", run_state="running")
+        pf_unk = transport.preflight_target(self.repo, "agy", "ag-unk", store.read_state(self.repo))
+        self.assertFalse(pf_unk["ok"])
+
+        # 2. Enqueue stage, chat, and kick while busy
+        with mock.patch.object(transport.ADAPTERS["tmux"], "is_alive", return_value=True):
+            res_stage = store.stage_issues(self.repo, [r0.id], False, transport.preflight_target, transport.dispatch_target)
+            res_chat = store.chat_issue(self.repo, r1.id, "Check edge case", transport.preflight_target, transport.dispatch_target)
+            res_kick = store.kick_message(self.repo, "claude", "cl-q1", "Audit logging", transport.preflight_target, transport.dispatch_target)
+        self.assertTrue(res_stage["ok"])
+        self.assertEqual(res_stage["dispatched"][0]["mode"], "queued")
+        self.assertTrue(res_chat["ok"])
+        self.assertEqual(res_chat["mode"], "queued")
+        self.assertTrue(res_kick["ok"])
+        self.assertEqual(res_kick["mode"], "queued")
+
+        st_mid = store.read_state(self.repo)
+        self.assertEqual(len(st_mid["dispatch_queue"]["claude:cl-q1"]), 3)
+        self.assertEqual(store.status_summary(self.repo)["queued_count"], 3)
+
+        # 3. Stop hook STILL enforces already-delivered pending_updates (e.g. from pre-existing work),
+        #    while exempting queued stage(#0)/chat(#1) until they are flushed!
+        r_deliv = store.create_issue(self.repo, "claude", "cl-q1", "Delivered earlier", "S2", "F2")
+        with store._locked_state(self.repo) as st:
+            st["pending_updates"][str(r_deliv.id)] = True
+        # Move r_deliv to staged manually so Stop sees an already-delivered staged obligation
+        deliv_staged = r_deliv.path.parent.parent / "staged" / r_deliv.path.name
+        deliv_staged.parent.mkdir(parents=True, exist_ok=True)
+        r_deliv.path.replace(deliv_staged)
+
+        with mock.patch.dict(os.environ, {"TMUX": "/tmp/tmux-501/default,1,0", "TMUX_PANE": "%21"}), mock.patch(
+            "munchkin.transport.find_agent_pid", return_value=os.getpid()
+        ), mock.patch("munchkin.hooks._spawn_queue_flush") as m_spawn:
+            blk = hooks.handle_hook("Stop", {"session_id": "cl-q1", "cwd": str(self.repo)}, agent="claude")
+            self.assertEqual(blk["decision"], "block")
+            self.assertIn(f"issue_id={r_deliv.id}", blk["reason"])
+            self.assertNotIn(f"issue_id={r0.id}", blk["reason"])
+            self.assertNotIn(f"issue_id={r1.id}", blk["reason"])
+            m_spawn.assert_not_called()
+
+            # Once delivered update clears, Stop allows idle (exempting queued #0/#1) and spawns flush
+            store.update_staging(self.repo, r_deliv.id, "Done", [])
+            alw = hooks.handle_hook("Stop", {"session_id": "cl-q1", "cwd": str(self.repo)}, agent="claude")
+            self.assertEqual(alw, {})
+            m_spawn.assert_called_once_with(self.repo.resolve(), "claude", "cl-q1")
+
+        # 4. flush_dispatch_queue respects pause, deferred-if-busy, re-prepends on error, and batches FIFO on success
+        store.pause_env(self.repo, "cl-q1")
+        self.assertEqual(transport.flush_dispatch_queue(self.repo, "claude", "cl-q1")["skipped"], "paused")
+        store.resume_env(self.repo, "cl-q1")
+
+        store.mark_session_running(self.repo, "claude", "cl-q1", run_state="running")
+        with mock.patch.object(transport.ADAPTERS["tmux"], "is_alive", return_value=True):
+            self.assertTrue(transport.flush_dispatch_queue(self.repo, "claude", "cl-q1")["deferred"])
+
+        store.mark_session_running(self.repo, "claude", "cl-q1", run_state="idle")
+        with mock.patch.object(transport.ADAPTERS["tmux"], "is_alive", return_value=True), mock.patch.object(
+            transport.ADAPTERS["tmux"], "send", return_value={"ok": False, "error": "tmux hiccup"}
+        ):
+            fail_fl = transport.flush_dispatch_queue(self.repo, "claude", "cl-q1")
+        self.assertFalse(fail_fl["ok"])
+        self.assertEqual(len(store.read_state(self.repo)["dispatch_queue"]["claude:cl-q1"]), 3)
+        self.assertEqual(store.read_state(self.repo)["sessions"]["claude:cl-q1"]["run_state"], "idle")
+
+        sent_prompts: list[str] = []
+        with mock.patch.object(transport.ADAPTERS["tmux"], "is_alive", return_value=True), mock.patch.object(
+            transport.ADAPTERS["tmux"],
+            "send",
+            side_effect=lambda sess, text: (sent_prompts.append(text) or {"ok": True, "mode": "live"}),
+        ):
+            ok_fl = transport.flush_dispatch_queue(self.repo, "claude", "cl-q1")
+        self.assertTrue(ok_fl["ok"])
+        self.assertEqual(ok_fl["flushed"], 3)
+        self.assertEqual(len(sent_prompts), 1)
+        self.assertIn("Queued Request 1/3", sent_prompts[0])
+        self.assertIn("Check edge case", sent_prompts[0])
+        self.assertIn("Audit logging", sent_prompts[0])
+        self.assertFalse(store.read_state(self.repo)["dispatch_queue"])
+        self.assertEqual(store.read_state(self.repo)["sessions"]["claude:cl-q1"]["run_state"], "running")
+
+        # 5. Headless busy race (BlockingIOError) queues cleanly and headless completion drains queued follow-ups
+        lock_path = transport._headless_lock_path(self.repo, "claude", "cl-hlq")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(transport.preflight_target(self.repo, "claude", "cl-hlq", {"sessions": {}})["mode"], "queued")
+            race_res = transport.dispatch_target(self.repo, "claude", "cl-hlq", "queued via race", {"ok": True, "mode": "headless"}, [])
+            self.assertEqual(race_res["mode"], "queued")
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+        hl_prompts: list[str] = []
+
+        def fake_headless(cmd, **kwargs):
+            hl_prompts.append(cmd[-1])
+            if len(hl_prompts) == 1:
+                store.enqueue_dispatch(self.repo, "claude", "cl-hlq", "Arrived mid-run", kind="chat")
+            return subprocess.CompletedProcess(cmd, 0, stdout="OK", stderr="")
+
+        with mock.patch("munchkin.transport.subprocess.run", side_effect=fake_headless):
+            dp_drain = transport.dispatch_target(self.repo, "claude", "cl-hlq", "Trigger run", {"ok": True, "mode": "headless"}, [])
+        self.assertTrue(dp_drain["ok"])
+        self.assertEqual(len(hl_prompts), 2)
+        self.assertIn("queued via race", hl_prompts[0])
+        self.assertIn("Trigger run", hl_prompts[0])
+        self.assertEqual(hl_prompts[1], "Arrived mid-run")
+
 
 if __name__ == "__main__":
     unittest.main()

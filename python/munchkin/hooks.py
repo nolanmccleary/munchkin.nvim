@@ -6,6 +6,8 @@ import json
 import os
 import re
 import shlex
+import subprocess
+import sys
 import time
 import urllib.request
 from contextlib import suppress
@@ -782,6 +784,40 @@ def _handle_post_tool_use(
     return {}
 
 
+def _spawn_queue_flush(repo_root: Path, agent: str, convo_id: str) -> None:
+    """Spawn a detached delayed queue flush after an idle Stop transition."""
+    if os.environ.get("MUNCHKIN_NO_AUTO_FLUSH") == "1" or os.environ.get("MUNCHKIN_HEADLESS") == "1":
+        return
+    py_dir = str(Path(__file__).resolve().parents[1])
+    env = dict(os.environ)
+    existing_pp = env.get("PYTHONPATH", "")
+    parts = [p for p in existing_pp.split(os.pathsep) if p]
+    if py_dir not in parts:
+        env["PYTHONPATH"] = os.pathsep.join([py_dir, *parts]) if parts else py_dir
+    with suppress(OSError):
+        subprocess.Popen(
+            [
+                sys.executable or "python3",
+                "-m",
+                "munchkin.cli",
+                "flush",
+                "--repo",
+                str(repo_root),
+                "--agent",
+                agent,
+                "--convo",
+                convo_id,
+                "--delay",
+                "0.8",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            env=env,
+        )
+
+
 def _handle_stop(
     repo_root: Path,
     convo_id: str,
@@ -803,10 +839,32 @@ def _handle_stop(
         _refresh_session(repo_root, convo_id, cwd, "idle", payload, agent=agent, state=st)
         return {"decision": "allow"}
 
+    queued_items = list((st.get("dispatch_queue") or {}).get(sk) or [])
+    queued_update_ids = {
+        int(i)
+        for it in queued_items
+        if isinstance(it, dict) and it.get("kind") in {"stage", "process", "generic"}
+        for i in (it.get("issue_ids") or [])
+    }
+    queued_reply_ids = {
+        int(i)
+        for it in queued_items
+        if isinstance(it, dict) and it.get("kind") in {"chat", "generic"}
+        for i in (it.get("issue_ids") or [])
+    }
+    has_queued_assess = any(isinstance(it, dict) and it.get("kind") == "assess" for it in queued_items)
+    has_queued_interrogate = any(isinstance(it, dict) and it.get("kind") == "interrogate" for it in queued_items)
+
+    def _allow_idle(cur_state: dict[str, Any] | None = None) -> dict[str, Any]:
+        _refresh_session(repo_root, convo_id, cwd, "idle", payload, agent=agent, state=cur_state)
+        if queued_items:
+            _spawn_queue_flush(repo_root, agent, convo_id)
+        return {"decision": "allow"}
+
     pending_map = st.get("pending_updates", {})
     reply_map = st.get("pending_replies", {})
     interrogations = st.get("interrogations", {})
-    pending_ints = [
+    pending_ints = [] if has_queued_interrogate else [
         (sid, s.get("status"))
         for sid, s in sorted(interrogations.items())
         if isinstance(s, dict)
@@ -814,7 +872,7 @@ def _handle_stop(
         and s.get("convo_id") == convo_id
         and s.get("status") in {"awaiting_agent", "closing"}
     ]
-    pending_assesses = [
+    pending_assesses = [] if has_queued_assess else [
         (pkey, str(pinfo.get("target") or pkey), [str(f) for f in (pinfo.get("files") or [])])
         for pkey, pinfo in sorted((st.get("pending_assessments") or {}).items())
         if isinstance(pinfo, dict)
@@ -822,16 +880,25 @@ def _handle_stop(
         and pinfo.get("convo_id") == convo_id
     ]
     if not pending_map and not reply_map and not pending_ints and not pending_assesses:
-        _refresh_session(repo_root, convo_id, cwd, "idle", payload, agent=agent, state=st)
-        return {"decision": "allow"}
+        return _allow_idle(st)
 
     all_owned = store.scan_issues(repo_root, agent=agent, convo_id=convo_id) if (pending_map or reply_map) else []
     awaits = set(st.get("consults", {}).get("open_awaits", {}).get(sk, []))
-    missing = [r.id for r in all_owned if r.bucket == "staged" and pending_map.get(str(r.id)) and str(r.id) not in awaits]
-    missing_replies = [r.id for r in all_owned if reply_map.get(str(r.id)) and str(r.id) not in awaits]
+    missing = [
+        r.id for r in all_owned
+        if r.bucket == "staged"
+        and pending_map.get(str(r.id))
+        and str(r.id) not in awaits
+        and r.id not in queued_update_ids
+    ]
+    missing_replies = [
+        r.id for r in all_owned
+        if reply_map.get(str(r.id))
+        and str(r.id) not in awaits
+        and r.id not in queued_reply_ids
+    ]
     if not missing and not missing_replies and not pending_ints and not pending_assesses:
-        _refresh_session(repo_root, convo_id, cwd, "idle", payload, agent=agent, state=st)
-        return {"decision": "allow"}
+        return _allow_idle(st)
 
     with store._locked_state(repo_root) as locked:
         sr = locked.setdefault("stop_retries", {})
@@ -858,8 +925,7 @@ def _handle_stop(
             allow_after_cap = False
 
     if allow_after_cap:
-        _refresh_session(repo_root, convo_id, cwd, "idle", payload, agent=agent)
-        return {"decision": "allow"}
+        return _allow_idle()
 
     prompts: list[str] = []
     if len(missing) == 1:

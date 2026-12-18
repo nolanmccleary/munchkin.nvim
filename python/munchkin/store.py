@@ -169,6 +169,7 @@ def _default_state() -> dict[str, Any]:
         "pending_updates": {},
         "pending_replies": {},
         "pending_issue_prompts": {},
+        "dispatch_queue": {},
         "mcp_reload_seq": 0,
         "mcp_pids": [],
         "stop_retries": {},
@@ -469,6 +470,24 @@ def _reconcile_state_dict(
                 changed = True
             elif len(kept_files) != len(pfiles):
                 pinfo["files"] = kept_files
+                changed = True
+
+    dq = st.get("dispatch_queue")
+    if not isinstance(dq, dict):
+        st["dispatch_queue"] = {}
+        changed = True
+    else:
+        for sk_q, q_items in list(dq.items()):
+            if not isinstance(q_items, list):
+                del dq[sk_q]
+                changed = True
+                continue
+            kept_q = [it for it in q_items if isinstance(it, dict) and str(it.get("prompt") or "").strip()]
+            if not kept_q:
+                del dq[sk_q]
+                changed = True
+            elif len(kept_q) != len(q_items):
+                dq[sk_q] = kept_q
                 changed = True
 
     max_live_id = max((iid for iid, _ in items), default=-1)
@@ -2000,6 +2019,112 @@ def drain_inbox(repo_root: Path, agent: str, convo_id: str) -> list[dict[str, An
         return list(st.get("consults", {}).get("inbox", {}).pop(sk, []))
 
 
+def _infer_dispatch_kind(prompt: str) -> str:
+    p = str(prompt or "")
+    if p.startswith("Munchkin :MunchkinStage"):
+        return "stage"
+    if p.startswith("Munchkin :MunchkinProcess"):
+        return "process"
+    if p.startswith("Munchkin message regarding Issue #"):
+        return "chat"
+    if p.startswith("Munchkin new issue request"):
+        return "kick"
+    if p.startswith("Munchkin interrogation"):
+        return "interrogate"
+    if p.startswith("Munchkin :MunchkinAssess"):
+        return "assess"
+    if p.startswith("Munchkin consultation"):
+        return "ask"
+    return "generic"
+
+
+def enqueue_dispatch(
+    repo_root: Path,
+    agent: str,
+    convo_id: str,
+    prompt: str,
+    *,
+    issue_ids: list[int] | None = None,
+    kind: str | None = None,
+) -> dict[str, Any]:
+    """Queue an outbound prompt for `(agent, convo_id)` when the session is busy."""
+    sk = session_key(agent, convo_id)
+    clean_ids = sorted({int(i) for i in (issue_ids or [])})
+    entry = {
+        "kind": kind or _infer_dispatch_kind(prompt),
+        "prompt": str(prompt),
+        "issue_ids": clean_ids,
+        "queued_at": time.time(),
+    }
+    with _locked_state(repo_root) as st:
+        q = st.setdefault("dispatch_queue", {}).setdefault(sk, [])
+        q.append(entry)
+        q_len = len(q)
+    return {"ok": True, "mode": "queued", "queued": True, "queue_len": q_len}
+
+
+def combine_queued_prompts(items: list[dict[str, Any]], extra_prompt: str | None = None) -> str:
+    """Combine queued prompts (and optional trailing prompt) in strict FIFO order."""
+    prompts = [
+        str(it.get("prompt") or "").strip()
+        for it in items
+        if isinstance(it, dict) and str(it.get("prompt") or "").strip()
+    ]
+    if extra_prompt and str(extra_prompt).strip():
+        prompts.append(str(extra_prompt).strip())
+    if not prompts:
+        return ""
+    if len(prompts) == 1:
+        return prompts[0]
+    parts = [f"### Queued Request {idx}/{len(prompts)}\n{body}" for idx, body in enumerate(prompts, 1)]
+    return (
+        f"Munchkin queued {len(prompts)} request(s) while you were busy — handle each in order:\n\n"
+        + "\n\n---\n\n".join(parts)
+    )
+
+
+def pop_dispatch_queue(repo_root: Path, agent: str, convo_id: str) -> list[dict[str, Any]]:
+    """Atomically pop all queued prompts for `(agent, convo_id)`."""
+    if not is_initialized(repo_root):
+        return []
+    sk = session_key(agent, convo_id)
+    with _locked_state(repo_root) as st:
+        dq = st.get("dispatch_queue")
+        if not isinstance(dq, dict):
+            return []
+        items = dq.pop(sk, [])
+        return list(items) if isinstance(items, list) else []
+
+
+def prepend_dispatch_queue(repo_root: Path, agent: str, convo_id: str, items: list[dict[str, Any]]) -> None:
+    """Re-prepend queued prompts to the front of `(agent, convo_id)`'s queue after a failed flush."""
+    if not items or not is_initialized(repo_root):
+        return
+    sk = session_key(agent, convo_id)
+    with _locked_state(repo_root) as st:
+        dq = st.setdefault("dispatch_queue", {})
+        cur = dq.get(sk)
+        dq[sk] = list(items) + (list(cur) if isinstance(cur, list) else [])
+
+
+def has_queued_dispatches(st: dict[str, Any], agent: str, convo_id: str) -> bool:
+    """Return True when `(agent, convo_id)` has queued outbound dispatches waiting."""
+    q = (st.get("dispatch_queue") or {}).get(session_key(agent, convo_id))
+    return isinstance(q, list) and len(q) > 0
+
+
+def mark_session_running(repo_root: Path, agent: str, convo_id: str, *, run_state: str = "running") -> None:
+    """Update existing session's `run_state` and `updated_at` immediately upon dispatch."""
+    if not is_initialized(repo_root):
+        return
+    sk = session_key(agent, convo_id)
+    with _locked_state(repo_root) as st:
+        sess = (st.get("sessions") or {}).get(sk)
+        if isinstance(sess, dict):
+            sess["run_state"] = run_state
+            sess["updated_at"] = time.time()
+
+
 def status_summary(repo_root: Path, *, full: bool = False) -> dict[str, Any]:
     if not is_initialized(repo_root):
         return {"ok": True, "initialized": False}
@@ -2011,6 +2136,11 @@ def status_summary(repo_root: Path, *, full: bool = False) -> dict[str, Any]:
         sessions_raw = [dict(s) for s in locked_st.get("sessions", {}).values() if isinstance(s, dict)]
         pending_updates = dict(locked_st.get("pending_updates", {}))
         pending_replies = dict(locked_st.get("pending_replies", {}))
+        queued_dispatches = {
+            str(k): len(v)
+            for k, v in (locked_st.get("dispatch_queue") or {}).items()
+            if isinstance(v, list) and v
+        }
 
     counts = {b: 0 for b in BUCKETS}
     for rec in records:
@@ -2033,6 +2163,8 @@ def status_summary(repo_root: Path, *, full: bool = False) -> dict[str, Any]:
         "sessions": sessions,
         "pending_updates": pending_updates,
         "pending_replies": pending_replies,
+        "queued_dispatches": queued_dispatches,
+        "queued_count": sum(queued_dispatches.values()),
         "issues": issues_out,
     }
 
@@ -3097,14 +3229,54 @@ def _list_repo_files(repo_root: Path, rel_target: str = ".") -> list[str]:
 def read_assessments(repo_root: Path) -> dict[str, Any]:
     ap = assess_path(repo_root)
     if not ap.is_file():
-        return {"version": 1, "entries": {}}
+        return {"version": 1, "entries": {}, "ignored": []}
     try:
         data = json.loads(ap.read_text(encoding="utf-8"))
         if isinstance(data, dict) and isinstance(data.get("entries"), dict):
-            return {"version": int(data.get("version", 1)), "entries": dict(data["entries"])}
+            raw_ig = data.get("ignored") or []
+            ignored = sorted({str(p).strip("/") for p in raw_ig if isinstance(p, str) and str(p).strip()}) if isinstance(raw_ig, list) else []
+            return {"version": int(data.get("version", 1)), "entries": dict(data["entries"]), "ignored": ignored}
     except (OSError, json.JSONDecodeError):
         pass
-    return {"version": 1, "entries": {}}
+    return {"version": 1, "entries": {}, "ignored": []}
+
+
+def _match_ignored(rel_p: str, ignored_set: set[str]) -> tuple[bool, str | None]:
+    """Return (is_direct_ignore, owning_ignore_path_or_None) for a repo-relative path."""
+    if not rel_p or rel_p == "." or not ignored_set:
+        return False, None
+    if rel_p in ignored_set:
+        return True, rel_p
+    for anc in sorted(ignored_set):
+        if rel_p.startswith(anc + "/"):
+            return False, anc
+    return False, None
+
+
+def toggle_assess_ignore(repo_root: Path, target: str) -> dict[str, Any]:
+    """Persistently toggle the `[i]` ignore flag for a file or directory in `.munchkin/assess.json`."""
+    rel_p, _ = _norm_rel_target(repo_root, target)
+    if rel_p == ".":
+        raise MunchkinError("Cannot ignore repository root '.'.")
+    if _is_excluded_rel(rel_p):
+        raise MunchkinError(f"Excluded internal path cannot be toggled: '{rel_p}'.")
+
+    with _locked_state(repo_root):
+        doc = read_assessments(repo_root)
+        ig_set = set(doc.get("ignored") or [])
+        if rel_p in ig_set:
+            ig_set.remove(rel_p)
+            ignored_now = False
+        else:
+            _, owner = _match_ignored(rel_p, ig_set)
+            if owner is not None:
+                raise MunchkinError(f"'{rel_p}' is ignored via parent '{owner}/' — unignore '{owner}/' first.")
+            ig_set = {p for p in ig_set if not p.startswith(rel_p + "/")}
+            ig_set.add(rel_p)
+            ignored_now = True
+        doc["ignored"] = sorted(ig_set)
+        atomic_write_text(assess_path(repo_root), json.dumps(doc, indent=2, sort_keys=True) + "\n")
+    return {"ok": True, "path": rel_p, "ignored": ignored_now, "ignored_paths": doc["ignored"]}
 
 
 def _harmonic_mean(values: list[float]) -> float:
@@ -3120,9 +3292,11 @@ def _eval_file_entry(
     entries: dict[str, Any],
     cur_intent_hash: str,
     pending_files: set[str],
+    ignored_set: set[str] | None = None,
 ) -> dict[str, Any]:
     ent = entries.get(rel_p)
     name = rel_p.rsplit("/", 1)[-1]
+    is_direct, ig_owner = _match_ignored(rel_p, ignored_set or set())
     base: dict[str, Any] = {
         "path": rel_p,
         "name": name,
@@ -3130,7 +3304,11 @@ def _eval_file_entry(
         "assessed": False,
         "stale": False,
         "stale_reasons": [],
-        "assessing": rel_p in pending_files,
+        "assessing": (rel_p in pending_files) and (ig_owner is None),
+        "ignored": ig_owner is not None,
+        "ignored_direct": is_direct,
+        "ignored_inherited": (ig_owner is not None and not is_direct),
+        "ignored_by": ig_owner or "",
         "intent_score": None,
         "bug_confidence": None,
         "health_score": None,
@@ -3183,69 +3361,91 @@ def _eval_dir_entry(
     entries: dict[str, Any],
     cur_intent_hash: str,
     pending_map: dict[str, Any],
+    ignored_set: set[str] | None = None,
 ) -> dict[str, Any]:
     prefix = "" if dir_rel == "." else (dir_rel + "/")
-    descendants = [fe for fp, fe in file_evals.items() if (dir_rel == "." or fp.startswith(prefix))]
-    total = len(descendants)
-    assessed = [fe for fe in descendants if fe["assessed"]]
+    all_descendants = [fe for fp, fe in file_evals.items() if (dir_rel == "." or fp.startswith(prefix))]
+    dir_direct, dir_owner = _match_ignored(dir_rel, ignored_set or set())
+    active_descendants = [fe for fe in all_descendants if not fe.get("ignored")]
+    ignored_files = len(all_descendants) - len(active_descendants)
+    total = len(active_descendants)
+    assessed = [fe for fe in active_descendants if fe["assessed"]]
     stale_count = sum(1 for fe in assessed if fe["stale"])
-    direct = entries.get(dir_rel) if isinstance(entries.get(dir_rel), dict) else None
+    direct = entries.get(dir_rel) if (dir_owner is None and isinstance(entries.get(dir_rel), dict)) else None
 
     intent_avg: int | None = None
     bug_avg: int | None = None
     health_avg: int | None = None
-    if assessed:
-        i_hm = _harmonic_mean([float(int(fe["intent_score"])) for fe in assessed])
-        b_hm = _harmonic_mean([float(int(fe["bug_confidence"])) for fe in assessed])
-        intent_avg = round(i_hm)
-        bug_avg = round(b_hm)
-        health_avg = round(_harmonic_mean([i_hm, b_hm]))
-    elif direct is not None:
-        intent_avg = int(direct.get("intent_score", 0))
-        bug_avg = int(direct.get("bug_confidence", 0))
-        health_avg = round(_harmonic_mean([float(intent_avg), float(bug_avg)]))
+    if dir_owner is None:
+        if assessed:
+            i_hm = _harmonic_mean([float(int(fe["intent_score"])) for fe in assessed])
+            b_hm = _harmonic_mean([float(int(fe["bug_confidence"])) for fe in assessed])
+            intent_avg = round(i_hm)
+            bug_avg = round(b_hm)
+            health_avg = round(_harmonic_mean([i_hm, b_hm]))
+        elif direct is not None:
+            intent_avg = int(direct.get("intent_score", 0))
+            bug_avg = int(direct.get("bug_confidence", 0))
+            health_avg = round(_harmonic_mean([float(intent_avg), float(bug_avg)]))
 
     reasons: list[str] = []
-    if stale_count > 0:
-        reasons.append(f"{stale_count} stale file(s)")
-    if direct is not None and direct.get("intent_hash", "") != cur_intent_hash:
-        reasons.append("intent updated")
+    if dir_owner is None:
+        if stale_count > 0:
+            reasons.append(f"{stale_count} stale file(s)")
+        if direct is not None and direct.get("intent_hash", "") != cur_intent_hash:
+            reasons.append("intent updated")
 
     gaps: list[str] = [str(x) for x in (direct.get("intent_gaps") or [])] if direct else []
     risks: list[str] = [str(x) for x in (direct.get("bug_risks") or [])] if direct else []
-    if not gaps:
-        for fe in assessed:
-            for g in fe.get("intent_gaps") or []:
-                gaps.append(f"[{fe['path']}] {g}")
+    if dir_owner is None:
+        if not gaps:
+            for fe in assessed:
+                for g in fe.get("intent_gaps") or []:
+                    gaps.append(f"[{fe['path']}] {g}")
+                    if len(gaps) >= 12:
+                        break
                 if len(gaps) >= 12:
                     break
-            if len(gaps) >= 12:
-                break
-    if not risks:
-        for fe in assessed:
-            for rk in fe.get("bug_risks") or []:
-                risks.append(f"[{fe['path']}] {rk}")
+        if not risks:
+            for fe in assessed:
+                for rk in fe.get("bug_risks") or []:
+                    risks.append(f"[{fe['path']}] {rk}")
+                    if len(risks) >= 12:
+                        break
                 if len(risks) >= 12:
                     break
-            if len(risks) >= 12:
-                break
 
-    assessing = dir_rel in pending_map or any(fe.get("assessing") for fe in descendants)
+    assessing = (dir_owner is None) and (dir_rel in pending_map or any(fe.get("assessing") for fe in active_descendants))
     name = "." if dir_rel == "." else dir_rel.rsplit("/", 1)[-1]
+    if dir_owner is not None:
+        summary_str = f"Ignored ({ignored_files} file(s) excluded from assess & rollups)."
+    elif direct is not None:
+        summary_str = str(direct.get("summary") or "")
+    elif total == 0 and ignored_files > 0:
+        summary_str = f"All {ignored_files} file(s) ignored."
+    elif assessed:
+        ig_note = f" ({ignored_files} ignored)" if ignored_files > 0 else ""
+        summary_str = f"Aggregated across {len(assessed)}/{total} assessed file(s){ig_note}."
+    else:
+        summary_str = "Not yet assessed."
+
     return {
         "path": dir_rel,
         "name": name,
         "kind": "dir",
-        "assessed": bool(assessed) or (direct is not None),
+        "assessed": (dir_owner is None) and (bool(assessed) or (direct is not None)),
         "stale": bool(reasons),
         "stale_reasons": reasons,
         "assessing": assessing,
+        "ignored": dir_owner is not None,
+        "ignored_direct": dir_direct,
+        "ignored_inherited": (dir_owner is not None and not dir_direct),
+        "ignored_by": dir_owner or "",
+        "ignored_files": ignored_files,
         "intent_score": intent_avg,
         "bug_confidence": bug_avg,
         "health_score": health_avg,
-        "summary": str(direct.get("summary") or "") if direct else (
-            f"Aggregated across {len(assessed)}/{total} assessed file(s)." if assessed else "Not yet assessed."
-        ),
+        "summary": summary_str,
         "intent_gaps": gaps,
         "bug_risks": risks,
         "agent": str(direct.get("agent") or "") if direct else "",
@@ -3280,6 +3480,7 @@ def get_assess_view(repo_root: Path, target: str | None = None) -> dict[str, Any
     st = read_state(repo_root)
     doc = read_assessments(repo_root)
     entries = doc.get("entries", {})
+    ignored_set = set(doc.get("ignored") or [])
     cur_intent_hash = _intent_corpus_hash(repo_root)
 
     pending_map = st.get("pending_assessments", {})
@@ -3291,7 +3492,7 @@ def get_assess_view(repo_root: Path, target: str | None = None) -> dict[str, Any
 
     all_files = _list_repo_files(repo_root, ".")
     file_evals = {
-        fp: _eval_file_entry(repo_root, fp, entries, cur_intent_hash, pending_files)
+        fp: _eval_file_entry(repo_root, fp, entries, cur_intent_hash, pending_files, ignored_set)
         for fp in all_files
     }
 
@@ -3309,7 +3510,7 @@ def get_assess_view(repo_root: Path, target: str | None = None) -> dict[str, Any
     def _build_tree_children(parent_rel: str, depth: int) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for sub_d in sorted(dir_subfolders.get(parent_rel, ())):
-            node = _eval_dir_entry(sub_d, file_evals, entries, cur_intent_hash, pending_map)
+            node = _eval_dir_entry(sub_d, file_evals, entries, cur_intent_hash, pending_map, ignored_set)
             node["depth"] = depth
             node["parent_path"] = parent_rel
             node["children"] = _build_tree_children(sub_d, depth + 1)
@@ -3324,10 +3525,10 @@ def get_assess_view(repo_root: Path, target: str | None = None) -> dict[str, Any
     tree = _build_tree_children(view_dir, 0)
     children = [{k: v for k, v in n.items() if k != "children"} for n in tree]
 
-    dir_eval = _eval_dir_entry(view_dir, file_evals, entries, cur_intent_hash, pending_map)
+    dir_eval = _eval_dir_entry(view_dir, file_evals, entries, cur_intent_hash, pending_map, ignored_set)
     target_eval = file_evals.get(rel_target) if target_kind == "file" else dir_eval
     if target_eval is None:
-        target_eval = _eval_file_entry(repo_root, rel_target, entries, cur_intent_hash, pending_files)
+        target_eval = _eval_file_entry(repo_root, rel_target, entries, cur_intent_hash, pending_files, ignored_set)
 
     sessions = sorted(
         st.get("sessions", {}).values(),
@@ -3344,6 +3545,7 @@ def get_assess_view(repo_root: Path, target: str | None = None) -> dict[str, Any
         "dir_eval": dir_eval,
         "children": children,
         "tree": tree,
+        "ignored": sorted(ignored_set),
         "pending_assessments": [dict(v) for v in pending_map.values() if isinstance(v, dict)],
         "sessions": sessions,
     }
@@ -3382,21 +3584,28 @@ def start_assessment(
     raw_list = clean_targets if clean_targets else [str(target or ".")]
     norm_pairs = _prune_covered_targets([_norm_rel_target(repo_root, raw_t) for raw_t in raw_list])
 
-    stored_entries = read_assessments(repo_root).get("entries", {})
+    assess_doc = read_assessments(repo_root)
+    stored_entries = assess_doc.get("entries", {})
+    ignored_set = set(assess_doc.get("ignored") or [])
     cur_intent_hash = _intent_corpus_hash(repo_root)
     n_intents = len(read_intent_corpus(repo_root)["entries"])
 
     file_status: dict[str, str] = {}
     skipped_fresh = 0
+    skipped_ignored = 0
     target_infos: list[tuple[str, str, list[str]]] = []
     for rel_t, abs_t in norm_pairs:
         kind_t = "file" if abs_t.is_file() else "dir"
-        flist = _list_repo_files(repo_root, rel_t)
-        if not flist:
+        raw_flist = _list_repo_files(repo_root, rel_t)
+        if not raw_flist:
             raise MunchkinError(f"No assessable source files found under '{rel_t}'.")
+        flist = [fp for fp in raw_flist if _match_ignored(fp, ignored_set)[1] is None]
+        skipped_ignored += len(raw_flist) - len(flist)
+        if not flist:
+            continue
         stale_or_new: list[str] = []
         for fp in flist:
-            ev = _eval_file_entry(repo_root, fp, stored_entries, cur_intent_hash, set())
+            ev = _eval_file_entry(repo_root, fp, stored_entries, cur_intent_hash, set(), ignored_set)
             if not ev["assessed"]:
                 file_status[fp] = "new"
                 stale_or_new.append(fp)
@@ -3411,6 +3620,9 @@ def start_assessment(
         else:
             chosen = flist
         target_infos.append((rel_t, kind_t, chosen))
+
+    if not target_infos:
+        raise MunchkinError("All selected files are ignored ([i]); press 'o' to unignore before assessing.")
 
     target_files = sorted({fp for _, _, flist in target_infos for fp in flist})
     rel_target, kind, _ = target_infos[0]
@@ -3444,7 +3656,12 @@ def start_assessment(
         else ""
     )
     targets_disp = ", ".join(norm_targets)
-    skipped_note = f", {skipped_fresh} fresh skipped" if skipped_fresh else ""
+    skipped_parts: list[str] = []
+    if skipped_fresh:
+        skipped_parts.append(f"{skipped_fresh} fresh skipped")
+    if skipped_ignored:
+        skipped_parts.append(f"{skipped_ignored} ignored skipped")
+    skipped_note = (", " + ", ".join(skipped_parts)) if skipped_parts else ""
     scope_desc = (
         f"target '{rel_target}' ({kind}, {len(target_files)} file(s){skipped_note})"
         if len(norm_targets) == 1
@@ -3504,6 +3721,7 @@ def start_assessment(
         "kind": kind,
         "file_count": len(target_files),
         "skipped_fresh": skipped_fresh,
+        "skipped_ignored": skipped_ignored,
         "agent": agent,
         "convo_id": resolved_convo,
         **res,

@@ -49,6 +49,27 @@ return function(T)
       vim.cmd("MunchkinPause")
       h.assert_eq(munchkin.statusline(repo), "Munchkin [PAUSED]")
       vim.cmd("MunchkinResume")
+
+      -- Queued outbound dispatches appear in statusline and disappear once flushed
+      local st_path = repo .. "/.munchkin/.state.json"
+      local st_tbl = vim.json.decode(h.read_file(st_path))
+      st_tbl.dispatch_queue = {
+        ["agy:487abc85-fda0-43fc-afcb-7a7835c857ed"] = {
+          { kind = "chat", prompt = "Follow up", issue_ids = { 0 }, queued_at = 1.0 },
+        },
+      }
+      local wfh = assert(io.open(st_path, "w"))
+      wfh:write(vim.json.encode(st_tbl))
+      wfh:close()
+      munchkin._status_cache = {}
+      h.assert_contains(munchkin.statusline(repo), "1 queued")
+      st_tbl.dispatch_queue = {}
+      local wfh2 = assert(io.open(st_path, "w"))
+      wfh2:write(vim.json.encode(st_tbl))
+      wfh2:close()
+      munchkin._status_cache = {}
+      h.assert_false(munchkin.statusline(repo):find("queued", 1, true) ~= nil)
+      cli.run_sync({ "flush", "--repo", repo })
     end)
 
     it("opens two-pane UI, enforces colors & circular boxes, recovers closed panes, guards RHS, and submits", function()
@@ -247,6 +268,35 @@ store.approve_issues(Path(%q), [3], False)
       local after_i_jump = table.concat(vim.api.nvim_buf_get_lines(rhs_buf, 0, -1, false), "\n")
       h.assert_contains(after_i_jump, "▾ Conversation (1)")
       h.assert_contains(after_i_jump, "Quick auto-expand")
+
+      -- Pressing <Left> inside expanded Message box preserves draft, collapses to Zone 1, and keeps RHS focus
+      feed_key("<Left>", "mtx", false)
+      local after_left_collapse = table.concat(vim.api.nvim_buf_get_lines(rhs_buf, 0, -1, false), "\n")
+      h.assert_contains(after_left_collapse, "▸ Conversation (1)")
+      h.assert_false(after_left_collapse:find("┌─ Message #1", 1, true) ~= nil)
+      h.assert_eq(vim.api.nvim_get_current_win(), recovered_rhs_win)
+      h.assert_eq(vim.api.nvim_win_get_cursor(recovered_rhs_win)[1], p_row)
+      h.assert_false(vim.bo[rhs_buf].modifiable)
+
+      -- Pressing <Left> again while collapsed jumps back to LHS issue list
+      feed_key("<Left>", "mtx", false)
+      h.assert_eq(vim.api.nvim_get_current_win(), lhs_win)
+
+      -- Return to RHS, expand & verify draft survived <Left> collapse, also test <Left> from history scroll area
+      feed_key("<CR>", "mtx", false)
+      h.assert_eq(vim.api.nvim_get_current_win(), recovered_rhs_win)
+      feed_key("j", "mx")
+      local re_expanded = table.concat(vim.api.nvim_buf_get_lines(rhs_buf, 0, -1, false), "\n")
+      h.assert_contains(re_expanded, "Quick auto-expand")
+      feed_key("k", "mx")
+      h.assert_false(vim.bo[rhs_buf].modifiable)
+      feed_key("<Left>", "mtx", false)
+      h.assert_contains(table.concat(vim.api.nvim_buf_get_lines(rhs_buf, 0, -1, false), "\n"), "▸ Conversation (1)")
+      h.assert_eq(vim.api.nvim_get_current_win(), recovered_rhs_win)
+
+      -- Re-enter Message box and clear test draft cleanly before adversarial checks
+      feed_key("j", "mx")
+      h.assert_true(vim.bo[rhs_buf].modifiable)
       feed_key("dd", "mtx", false)
 
       -- Adversarial RHS guard 1: mutating random immutable lines / deleting borders self-heals immediately

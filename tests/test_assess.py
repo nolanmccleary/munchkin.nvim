@@ -358,6 +358,132 @@ class TestAssess(unittest.TestCase):
             self.assertEqual(store.get_assess_view(repo, "src")["dir_eval"]["health_score"], 0)
             self.assertEqual(store.get_assess_view(repo, ".")["dir_eval"]["health_score"], 0)
 
+    def test_assess_persistent_ignore_flag_rollups_and_run_skip(self):
+        import contextlib
+        import io
+        from munchkin import cli
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._setup_repo(td)
+            ok_pf = lambda *a: {"ok": True, "mode": "tmux"}
+            prompts: list[str] = []
+            ok_dp = lambda r, ag, cv, prompt, pf, recs: (prompts.append(prompt) or {"ok": True, "mode": "tmux"})
+
+            # Record assessments across all 4 files so scores exist before ignoring:
+            # README.md = 100, src/main.py = 80, src/util.py = 80, src/nested/deep.py = 20
+            store.record_assessment(
+                repo,
+                entries=[
+                    {"path": "README.md", "intent_score": 100, "bug_confidence": 100, "summary": "ok"},
+                    {"path": "src/main.py", "intent_score": 80, "bug_confidence": 80, "summary": "ok"},
+                    {"path": "src/util.py", "intent_score": 80, "bug_confidence": 80, "summary": "ok"},
+                    {"path": "src/nested/deep.py", "intent_score": 20, "bug_confidence": 20, "summary": "low"},
+                ],
+                target=".",
+                agent="agy",
+                convo_id="c-assess",
+            )
+            base_view = store.get_assess_view(repo, ".")
+            self.assertEqual(base_view["dir_eval"]["total_files"], 4)
+            self.assertEqual(base_view["dir_eval"]["assessed_files"], 4)
+            self.assertEqual(base_view["dir_eval"]["ignored_files"], 0)
+            base_health = base_view["dir_eval"]["health_score"]
+            self.assertLess(base_health, 80)
+
+            # Reject ignoring repo root or internal paths
+            with self.assertRaises(store.MunchkinError):
+                store.toggle_assess_ignore(repo, ".")
+            with self.assertRaises(store.MunchkinError):
+                store.toggle_assess_ignore(repo, ".munchkin/assess.json")
+
+            # Ignore low-scoring src/nested folder -> excluded from src and root rollups/counts
+            tog = store.toggle_assess_ignore(repo, "src/nested")
+            self.assertTrue(tog["ok"])
+            self.assertTrue(tog["ignored"])
+            self.assertEqual(tog["ignored_paths"], ["src/nested"])
+
+            # Inherited child cannot be independently toggled while parent is ignored
+            with self.assertRaises(store.MunchkinError) as ctx:
+                store.toggle_assess_ignore(repo, "src/nested/deep.py")
+            self.assertIn("src/nested", str(ctx.exception))
+
+            root_after = store.get_assess_view(repo, ".")
+            self.assertEqual(root_after["dir_eval"]["total_files"], 3)
+            self.assertEqual(root_after["dir_eval"]["assessed_files"], 3)
+            self.assertEqual(root_after["dir_eval"]["ignored_files"], 1)
+            self.assertGreater(root_after["dir_eval"]["health_score"], base_health)
+            nested_view = store.get_assess_view(repo, "src/nested")
+            self.assertTrue(nested_view["dir_eval"]["ignored"])
+            self.assertTrue(nested_view["dir_eval"]["ignored_direct"])
+            deep_view = store.get_assess_view(repo, "src/nested/deep.py")
+            self.assertTrue(deep_view["target_eval"]["ignored"])
+            self.assertTrue(deep_view["target_eval"]["ignored_inherited"])
+            self.assertEqual(deep_view["target_eval"]["ignored_by"], "src/nested")
+
+            # Ignoring a parent prunes redundant child ignore entries
+            store.toggle_assess_ignore(repo, "src/main.py")
+            self.assertEqual(sorted(store.read_assessments(repo)["ignored"]), ["src/main.py", "src/nested"])
+            store.toggle_assess_ignore(repo, "src")
+            self.assertEqual(store.read_assessments(repo)["ignored"], ["src"])
+
+            # Root still has README.md; unignore src and ignore src/nested only for run_skip check
+            store.toggle_assess_ignore(repo, "src")
+            store.toggle_assess_ignore(repo, "src/nested")
+
+            # start_assessment(".", force=True) skips src/nested/deep.py and preserves ignored across record_assessment
+            run_res = store.start_assessment(
+                repo,
+                target=".",
+                agent="agy",
+                convo_id="c-assess",
+                preflight_fn=ok_pf,
+                dispatch_fn=ok_dp,
+                force=True,
+            )
+            self.assertEqual(run_res["file_count"], 3)
+            self.assertEqual(run_res["skipped_ignored"], 1)
+            self.assertNotIn("src/nested/deep.py", prompts[-1])
+
+            store.record_assessment(
+                repo,
+                entries=[{"path": "README.md", "intent_score": 95, "bug_confidence": 95, "summary": "re-checked"}],
+                target=".",
+                agent="agy",
+                convo_id="c-assess",
+            )
+            self.assertEqual(store.read_assessments(repo)["ignored"], ["src/nested"])
+
+            # If all files in scope are ignored, start_assessment fails cleanly
+            with self.assertRaises(store.MunchkinError) as all_ign:
+                store.start_assessment(
+                    repo,
+                    target="src/nested",
+                    agent="agy",
+                    convo_id="c-assess",
+                    preflight_fn=ok_pf,
+                    dispatch_fn=ok_dp,
+                    force=True,
+                )
+            self.assertIn("ignored", str(all_ign.exception).lower())
+
+            # Unignore src/nested -> cached score for deep.py restores immediately
+            untog = store.toggle_assess_ignore(repo, "src/nested")
+            self.assertFalse(untog["ignored"])
+            restored = store.get_assess_view(repo, ".")
+            self.assertEqual(restored["dir_eval"]["total_files"], 4)
+            self.assertEqual(restored["dir_eval"]["ignored_files"], 0)
+            self.assertEqual(store.get_assess_view(repo, "src/nested/deep.py")["target_eval"]["health_score"], 20)
+
+            # cli.main(["assess", "ignore", ...]) round-trips cleanly
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli.main(["assess", "ignore", "--repo", str(repo), "--target", "README.md"])
+            self.assertEqual(rc, 0)
+            cli_out = json.loads(buf.getvalue())
+            self.assertTrue(cli_out["ignored"])
+            self.assertEqual(cli_out["path"], "README.md")
+            self.assertEqual(store.read_assessments(repo)["ignored"], ["README.md"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

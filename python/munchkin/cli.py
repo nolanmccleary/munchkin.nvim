@@ -35,6 +35,7 @@ CLI_SUBCOMMANDS = (
     "chat",
     "interrogate",
     "assess",
+    "flush",
     "hook",
     "mcp",
 )
@@ -135,12 +136,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_int.add_argument("--force", action="store_true")
 
     p_assess = add("assess")
-    p_assess.add_argument("action", choices=("run", "view", "record"))
+    p_assess.add_argument("action", choices=("run", "view", "record", "ignore"))
     p_assess.add_argument("--target", default=".")
     p_assess.add_argument("--targets", nargs="*", default=None)
     p_assess.add_argument("--agent", default=None)
     p_assess.add_argument("--convo", default=None)
     p_assess.add_argument("--payload", default=None)
+
+    p_flush = add("flush")
+    p_flush.add_argument("--agent", default=None)
+    p_flush.add_argument("--convo", default=None)
+    p_flush.add_argument("--delay", type=float, default=0.0)
 
     p_hook = add("hook", repo=False)
     p_hook.add_argument("--agent", choices=("agy", "claude"), default=None)
@@ -247,6 +253,8 @@ def _dispatch(args: argparse.Namespace, repo_root: Path, *, in_worker: bool = Fa
             act = args.action
             if act == "view":
                 res = store.get_assess_view(repo_root, target=args.target)
+            elif act == "ignore":
+                res = store.toggle_assess_ignore(repo_root, args.target)
             elif act == "run":
                 if not args.agent or not args.convo:
                     raise store.MunchkinError("assess run requires --agent and --convo.")
@@ -273,6 +281,21 @@ def _dispatch(args: argparse.Namespace, repo_root: Path, *, in_worker: bool = Fa
                     agent=str(payload.get("agent") or args.agent or "agy"),
                     convo_id=str(payload.get("convo_id") or args.convo or ""),
                 )
+        elif cmd == "flush":
+            if args.agent and args.convo:
+                res = transport.flush_dispatch_queue(repo_root, args.agent, args.convo, delay=float(args.delay))
+            else:
+                st = store.read_state(repo_root) if store.is_initialized(repo_root) else {}
+                dq = st.get("dispatch_queue") if isinstance(st, dict) else {}
+                results: list[dict[str, Any]] = []
+                if isinstance(dq, dict):
+                    for sk_q in sorted(dq.keys()):
+                        if ":" not in sk_q:
+                            continue
+                        ag, cv = sk_q.split(":", 1)
+                        r_fl = transport.flush_dispatch_queue(repo_root, ag, cv, delay=float(args.delay))
+                        results.append({"agent": ag, "convo_id": cv, **r_fl})
+                res = {"ok": all(r.get("ok", False) for r in results), "flushed_sessions": results}
         else:
             return {"ok": False, "error": f"Unknown command: {cmd}"}, 1
         return res, (0 if res.get("ok", True) else 1)

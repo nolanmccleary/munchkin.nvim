@@ -294,7 +294,11 @@ function M.submit()
   }, function(ok, res)
     S.submitting = false
     if ok and type(res) == "table" and res.ok then
-      ui.notify(string.format("sent issue to %s/%s (%s)", s_str(sess.agent), short_id, s_str(res.mode ~= nil and res.mode ~= vim.NIL and res.mode or "dispatched")))
+      if res.mode == "queued" then
+        ui.notify(string.format("queued issue for %s/%s (will send when idle)", s_str(sess.agent), short_id))
+      else
+        ui.notify(string.format("sent issue to %s/%s (%s)", s_str(sess.agent), short_id, s_str(res.mode ~= nil and res.mode ~= vim.NIL and res.mode or "dispatched")))
+      end
     else
       local err = (type(res) == "table" and res.error) or res or "kick failed"
       ui.notify(string.format("failed sending to %s/%s: %s", s_str(sess.agent), short_id, tostring(err)), vim.log.levels.ERROR)

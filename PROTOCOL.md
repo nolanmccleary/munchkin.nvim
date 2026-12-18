@@ -102,6 +102,7 @@ Kept strictly out of YAML files to prevent user disorientation:
 - `sessions`: Live session/terminal registry keyed by `(agent, convo_id)` (PID, terminal adapter, window/pane ID, `cwd`, `run_state`, last-seen timestamp).
 - `last_processed_comments_hash`: Map of `issue_id -> sha256(staging_comments)` for `:MunchkinProcess` change detection.
 - `pending_updates`: Map of `issue_id -> bool` (set on `:MunchkinStage` / `:MunchkinProcess` kick, cleared when `munchkin_update_staging` runs).
+- `dispatch_queue`: Per-session FIFO list of outbound prompts queued while an agent is busy, auto-flushed on `Stop` (when live) or drained inline after headless runs complete.
 - `consults`: Async consultation state (open awaits exempting `Stop`, round/hop counters, queued inbox replies awaiting `PreInvocation`).
 
 ---
@@ -178,12 +179,13 @@ Terminal interaction sits behind a pluggable adapter interface (`find_session`, 
 
 ### 3-Branch Dispatch Matrix (Checked During Pre-Flight)
 
-1. **Live agent on `<convo_id>` in a controllable terminal (verified live in `foreground_processes` and idle):**
-   - Kick live via PTY bracketed paste + delayed `Enter`.
-2. **Live agent on `<convo_id>` in an uncontrollable/unsupported terminal (or busy on an incompatible prompt):**
+1. **Live agent on `<convo_id>` in a controllable terminal (verified live in `foreground_processes`):**
+   - If idle: kick live via PTY bracketed paste + delayed `Enter`.
+   - If busy (`running` / `awaiting_permission`): enqueue the prompt into `.munchkin/.state.json`'s `dispatch_queue` and auto-flush (batched FIFO) as soon as its `Stop` hook marks the session idle.
+2. **Live agent on `<convo_id>` in an uncontrollable/unsupported terminal:**
    - **Refuse pre-flight** and report clearly. Never spawn a parallel headless `--resume -p` against an already-open conversation. User can close that terminal (allowing headless dispatch) or `:MunchkinTransfer` ownership.
 3. **No live agent process running `<convo_id>`:**
-   - Dispatch headlessly in the background: `agy --resume <convo_id> -p "<msg>"` (or `claude --resume <convo_id> -p --permission-mode acceptEdits ... -- "<msg>"`), with non-interactive MCP tool allowlisting so the user can `/resume` into it anytime later.
+   - Dispatch headlessly in the background: `agy --resume <convo_id> -p "<msg>"` (or `claude --resume <convo_id> -p --permission-mode acceptEdits ... -- "<msg>"`), with non-interactive MCP tool allowlisting so the user can `/resume` into it anytime later. If another headless run for `(agent, convo_id)` is already active, enqueue into `dispatch_queue` and drain immediately once the active run releases its lock.
 
 ---
 
@@ -219,7 +221,7 @@ Consultations are **non-blocking** so multiple agents can be kicked in parallel 
 
 1. **Scope:**
    - `:MunchkinAssess [path]` runs a fresh assessment across the entire repo (default `.`), a folder (recursively), or a single file, and opens the two-pane explorer immediately.
-   - `:MunchkinAssess -i [path]` opens the two-pane recursive tree explorer using cached assessments without auto-dispatching (`<CR>` toggles directory fold or focuses RHS detail, `\`/`<Left>` jumps to parent directory, `<Right>` expands/enters, `<Space>` toggles target queue `[x]` from LHS or RHS, `a` toggle-queues all targets in current scope, `c` submits queued targets in batch, `i` launches focused `:MunchkinInterrogate`, `m` switches sticky model/agent, `o` opens file in edit pane).
+   - `:MunchkinAssess -i [path]` opens the two-pane recursive tree explorer using cached assessments without auto-dispatching (`<CR>` toggles directory fold or focuses RHS detail, `\`/`<Left>` jumps to parent directory, `<Right>` expands/enters, `<Space>` toggles target queue `[x]` from LHS or RHS, `o` toggles persistent `[i]` ignore, `a` toggle-queues all non-ignored targets in current scope, `c` submits queued targets in batch, `i` launches focused `:MunchkinInterrogate`, `m` switches sticky model/agent, `e` opens file in edit pane).
 2. **Calibrated Scoring & Staleness:**
    - Each assessed file stores `intent_score` (0–100, penalizing unexplained/contradictory code vs. `.munchkin/intent.yaml`), `bug_confidence` (0–100), `health_score` (average), `intent_gaps`, `bug_risks`, `file_hash`, and `intent_hash` in `.munchkin/assess.json`.
    - Directory health bars roll up deterministically from descendant file scores (`assessed_files / total_files`). Any file modification or `.munchkin/intent.yaml` change automatically marks affected entries and ancestor folders `stale`.

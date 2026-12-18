@@ -15,6 +15,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from . import store
 from .store import IssueRecord, _pid_alive as pid_alive, munchkin_dir, session_key
 
 STALE_BUSY_TTL_SECONDS = 600.0
@@ -516,32 +517,25 @@ def preflight_target(
         term_name = str(sess.get("terminal", "unknown"))
         adapter = ADAPTERS.get(term_name)
         live_pane = bool(adapter is not None and adapter.is_alive(sess))
+        if not (live_pane and adapter is not None):
+            return {
+                "ok": False,
+                "error": (
+                    f"{agent}/{convo_id} is running in an uncontrollable terminal ({term_name}); "
+                    "close that terminal to allow headless dispatch or :MunchkinTransfer ownership."
+                ),
+            }
         run_state = str(sess.get("run_state", "idle"))
         age = time.time() - float(sess.get("updated_at") or 0.0)
         if run_state in {"running", "awaiting_permission"} and age < STALE_BUSY_TTL_SECONDS:
-            if adapter is None or live_pane:
-                return {
-                    "ok": False,
-                    "error": (
-                        f"{agent}/{convo_id} is currently busy ({run_state}); "
-                        "wait for it to finish or approve the prompt before dispatching."
-                    ),
-                }
-        if live_pane and adapter is not None:
-            return {"ok": True, "mode": "live", "adapter": adapter.name, "session": sess}
-        return {
-            "ok": False,
-            "error": (
-                f"{agent}/{convo_id} is running in an uncontrollable terminal ({term_name}); "
-                "close that terminal to allow headless dispatch or :MunchkinTransfer ownership."
-            ),
-        }
+            return {"ok": True, "mode": "queued", "queued": True, "busy_reason": run_state}
+        return {"ok": True, "mode": "live", "adapter": adapter.name, "session": sess}
 
     if agent not in SUPPORTED_HEADLESS_AGENTS:
         supported = ", ".join(sorted(SUPPORTED_HEADLESS_AGENTS))
         return {"ok": False, "error": f"Headless dispatch is supported for ({supported}) only (got '{agent}')."}
     if _is_headless_busy(repo_root, agent, convo_id):
-        return {"ok": False, "error": f"Headless dispatch already active for {agent}/{convo_id}."}
+        return {"ok": True, "mode": "queued", "queued": True, "busy_reason": "headless_active"}
     return {"ok": True, "mode": "headless"}
 
 
@@ -552,14 +546,34 @@ def dispatch_target(
     prompt: str,
     preflight: dict[str, Any],
     records: list[IssueRecord],
+    *,
+    _drain_depth: int = 0,
 ) -> dict[str, Any]:
-    """Execute live PTY kick or headless `--resume` dispatch (`agy` / `claude`)."""
-    del records
+    """Execute live PTY kick, queue if busy, or run headless `--resume` dispatch (`agy` / `claude`)."""
     mode = preflight.get("mode")
+    if mode == "queued":
+        return store.enqueue_dispatch(
+            repo_root,
+            agent,
+            convo_id,
+            prompt,
+            issue_ids=[r.id for r in records],
+        )
+
     if mode == "live":
         adapter_name = str(preflight.get("adapter", ""))
         adapter = ADAPTERS.get(adapter_name)
-        return adapter.send(preflight["session"], prompt) if adapter else {"ok": False, "error": f"Unknown adapter '{adapter_name}'"}
+        if adapter is None:
+            return {"ok": False, "error": f"Unknown adapter '{adapter_name}'"}
+        prior = store.pop_dispatch_queue(repo_root, agent, convo_id)
+        final_prompt = store.combine_queued_prompts(prior, prompt) if prior else prompt
+        res = adapter.send(preflight["session"], final_prompt)
+        if not res.get("ok"):
+            if prior:
+                store.prepend_dispatch_queue(repo_root, agent, convo_id, prior)
+            return res
+        store.mark_session_running(repo_root, agent, convo_id, run_state="running")
+        return res
 
     if mode != "headless":
         return {"ok": False, "error": f"Invalid dispatch mode: {mode}"}
@@ -572,13 +586,24 @@ def dispatch_target(
     lock_path = _headless_lock_path(repo_root, agent, convo_id)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
+    headless_ok = False
     try:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
         except BlockingIOError:
-            return {"ok": False, "mode": "headless", "error": f"Headless dispatch already running for {agent}/{convo_id}."}
+            return store.enqueue_dispatch(
+                repo_root,
+                agent,
+                convo_id,
+                prompt,
+                issue_ids=[r.id for r in records],
+            )
 
-        cmd = _build_headless_cmd(agent, convo_id, prompt)
+        prior = store.pop_dispatch_queue(repo_root, agent, convo_id)
+        final_prompt = store.combine_queued_prompts(prior, prompt) if prior else prompt
+        cmd = _build_headless_cmd(agent, convo_id, final_prompt)
         strip_env = {
             "TMUX",
             "TMUX_PANE",
@@ -597,8 +622,12 @@ def dispatch_target(
         try:
             proc = subprocess.run(cmd, cwd=str(repo_root), env=child_env, capture_output=True, text=True, timeout=300, check=False)
         except OSError as exc:
+            if prior:
+                store.prepend_dispatch_queue(repo_root, agent, convo_id, prior)
             return {"ok": False, "mode": "headless", "error": f"Failed to run {agent}: {exc}"}
         except subprocess.TimeoutExpired as exc:
+            if prior:
+                store.prepend_dispatch_queue(repo_root, agent, convo_id, prior)
             out_part = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
             err_part = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
             with suppress(OSError):
@@ -619,15 +648,75 @@ def dispatch_target(
         explicit_deny = (agent == "agy") and bool(re.search(r"(?im)^\s*jetski:.*(?:auto-denied|no output produced)", stderr_text))
         claude_err = (agent == "claude") and empty_out and ("error" in stderr_lower)
         if proc.returncode != 0 or explicit_deny or claude_err or (empty_out and ("auto-denied" in stderr_lower or "no output produced" in stderr_lower)):
+            if prior:
+                store.prepend_dispatch_queue(repo_root, agent, convo_id, prior)
             return {
                 "ok": False,
                 "mode": "headless",
                 "error": f"{agent} --resume failed or auto-denied a tool (exit {proc.returncode}). See {log_file}",
                 "log_file": str(log_file),
             }
-        return {"ok": True, "mode": "headless", "log_file": str(log_file)}
+        headless_ok = True
+        result: dict[str, Any] = {"ok": True, "mode": "headless", "log_file": str(log_file)}
     finally:
-        with suppress(OSError):
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        if acquired:
+            with suppress(OSError):
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
         with suppress(OSError):
             os.close(lock_fd)
+
+    if headless_ok and _drain_depth < 10 and store.is_initialized(repo_root):
+        st_after = store.read_state(repo_root)
+        if store.has_queued_dispatches(st_after, agent, convo_id):
+            flush_dispatch_queue(repo_root, agent, convo_id, delay=0.0, _drain_depth=_drain_depth + 1)
+    return result
+
+
+def flush_dispatch_queue(
+    repo_root: Path,
+    agent: str,
+    convo_id: str,
+    *,
+    delay: float = 0.0,
+    _drain_depth: int = 0,
+) -> dict[str, Any]:
+    """Drain queued outbound dispatches for `(agent, convo_id)` if the session is now idle."""
+    if delay > 0:
+        time.sleep(delay)
+    if not store.is_initialized(repo_root):
+        return {"ok": True, "flushed": 0}
+    sk = session_key(agent, convo_id)
+    items: list[dict[str, Any]] = []
+    pf: dict[str, Any] = {}
+    with store._locked_state(repo_root) as st:
+        store._reconcile_state_dict(repo_root, st)
+        q = (st.get("dispatch_queue") or {}).get(sk)
+        if not isinstance(q, list) or not q:
+            return {"ok": True, "flushed": 0}
+        if store.is_paused(st, agent, convo_id):
+            return {"ok": True, "flushed": 0, "skipped": "paused"}
+        pf = preflight_target(repo_root, agent, convo_id, st)
+        if pf.get("mode") == "queued":
+            return {"ok": True, "flushed": 0, "deferred": True, "busy_reason": pf.get("busy_reason")}
+        if not pf.get("ok"):
+            return {"ok": False, "flushed": 0, "error": pf.get("error", "Preflight failed")}
+        items = list(st["dispatch_queue"].pop(sk, []))
+        if pf.get("mode") == "live":
+            sess = (st.get("sessions") or {}).get(sk)
+            if isinstance(sess, dict):
+                sess["run_state"] = "running"
+                sess["updated_at"] = time.time()
+
+    combined = store.combine_queued_prompts(items)
+    if not combined:
+        return {"ok": True, "flushed": 0}
+    try:
+        res = dispatch_target(repo_root, agent, convo_id, combined, pf, [], _drain_depth=_drain_depth + 1)
+    except Exception as exc:
+        res = {"ok": False, "error": str(exc)}
+    if not res.get("ok"):
+        store.prepend_dispatch_queue(repo_root, agent, convo_id, items)
+        if pf.get("mode") == "live":
+            store.mark_session_running(repo_root, agent, convo_id, run_state="idle")
+        return {"ok": False, "flushed": 0, **res}
+    return {"ok": True, "flushed": len(items), **res}
